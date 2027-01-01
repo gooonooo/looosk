@@ -744,7 +744,7 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
       const visibleRecords = page.records
         .filter((rec) => {
           if (moduleName === 'teamNotifications') {
-            return getNotificationRecipientUid(rec.data, rec.ownerUid) === auth.caller.uid;
+            return (getNotificationRecipientUid(rec.data) || rec.ownerUid) === auth.caller.uid;
           }
           if (
             visMode === 'assigned' &&

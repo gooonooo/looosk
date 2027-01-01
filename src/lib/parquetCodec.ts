@@ -17,9 +17,10 @@ import zlib from 'node:zlib';
  * - Clean empty-table metadata (0 row groups when numRows === 0)
  * - Full round-trip decode & structural integrity verification
  *
- * NOTE: Current implementation buffers the single row group in memory; multi-row-group
- * streaming for very large tables is not yet implemented. External reader verification
- * (DuckDB / PyArrow / Polars) must be run in an environment with those tools installed.
+ * NOTE: Multi-row-group encoding (DEFAULT_PARQUET_ROW_GROUP_SIZE = 5000) is implemented to bound
+ * per-column encoding buffers; the final assembled file bytes are still concatenated into a
+ * single Buffer before upload. External reader verification (DuckDB / PyArrow / Polars) must
+ * be run in an environment where those tools are installed.
  */
 
 export const PARQUET_MAGIC = Buffer.from('PAR1', 'ascii');

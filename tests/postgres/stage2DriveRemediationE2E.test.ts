@@ -229,6 +229,7 @@ describe('Stage 2 Google Drive BYOS remediation (PGlite-backed)', () => {
     await db.query('DELETE FROM workspace_drive_files');
     await db.query('DELETE FROM workspace_shared_drive_folders');
     await db.query('DELETE FROM workspace_member_drive_folders');
+    await db.query('DELETE FROM workspace_drive_folder_identities');
     await db.query('DELETE FROM workspace_drive_connections');
     await db.query('DELETE FROM oauth_pending_states');
   });
@@ -534,6 +535,7 @@ describe('Stage 2 Google Drive BYOS remediation (PGlite-backed)', () => {
     await db.query('DELETE FROM workspace_drive_files');
     await db.query('DELETE FROM workspace_shared_drive_folders');
     await db.query('DELETE FROM workspace_member_drive_folders');
+    await db.query('DELETE FROM workspace_drive_folder_identities');
     await db.query('DELETE FROM workspace_drive_connections');
     const wsStatusNoFolders = await request(app)
       .get('/api/byos/ws_s2_owner/status')

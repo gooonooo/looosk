@@ -261,7 +261,7 @@ describe('PostgreSQL Sync Hub + 4-Hour Archival Engine (Real PGlite PostgreSQL)'
       archiveInactivityMs: fourHoursMs,
       maxDirtyAgeMs: fourHoursMs * 2,
     });
-    expect(DEFAULT_ARCHIVE_INACTIVITY_MS).toBe(180_000);
+    expect(DEFAULT_ARCHIVE_INACTIVITY_MS).toBe(fourHoursMs);
 
     const { cloudBroker, files } = createMemoryCloudBroker({ provider: 'google-drive' });
     const archiveEngine = createCloudArchiveEngine({

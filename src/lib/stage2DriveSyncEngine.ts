@@ -4476,7 +4476,12 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
         }
 
         // 3. Optional Stage 1 Legacy Drive Archive Fallback Recovery (Admin only)
-        if (canTryLegacyWithoutStage2 && options.loadStage1ArchiveSnapshot && !result.reconnectRequired) {
+        if (
+          canTryLegacyWithoutStage2 &&
+          options.loadStage1ArchiveSnapshot &&
+          !result.reconnectRequired &&
+          failedStage2Modules.size === 0
+        ) {
           try {
             const stage1 = await options.loadStage1ArchiveSnapshot(workspaceId);
             if (stage1 && stage1.snapshot) {
@@ -4777,6 +4782,10 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
         lastCacheReleaseFailedAt,
         lastCacheReleaseErrorCode,
       };
+    },
+
+    isAutoCacheEvictionEnabled(): boolean {
+      return autoCacheEvictionEnabled;
     },
 
     async listWorkspacesEligibleForCacheRelease(

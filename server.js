@@ -16488,8 +16488,8 @@ var TeamHubService = class {
         };
         state.roundRobinEnabled = Boolean(loaded.teamSettings.roundRobinEnabled);
       }
+      this.hydratedWorkspaces.add(workspaceId);
       if (loaded.mode === "cloud_byos_server_brokered") {
-        this.hydratedWorkspaces.add(workspaceId);
         return {
           mode: loaded.mode,
           provider: loaded.provider ?? "none"
@@ -35685,6 +35685,26 @@ var POSTGRES_SYNC_MIGRATIONS = [
       `CREATE INDEX IF NOT EXISTS idx_ws_drive_restoration_tasks_status
         ON workspace_drive_restoration_tasks (workspace_id, status)`
     ]
+  },
+  {
+    version: 11,
+    name: "011_performance_and_dedup_indexes",
+    nonTransactional: true,
+    statements: [
+      `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_sync_records_ws_mod_active_seq
+        ON sync_records (workspace_id, module, is_deleted, last_seq_no ASC)`,
+      `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_sync_records_ws_mod_owner_active_seq
+        ON sync_records (workspace_id, module, owner_uid, is_deleted, last_seq_no ASC)`,
+      `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_sync_records_contacts_email_norm
+        ON sync_records (workspace_id, LOWER(TRIM(COALESCE(data_json->>'email', ''))))
+        WHERE module = 'contacts' AND is_deleted = FALSE`,
+      `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_sync_records_companies_name_norm
+        ON sync_records (workspace_id, LOWER(TRIM(regexp_replace(COALESCE(data_json->>'name', ''), '\\s+', ' ', 'g'))))
+        WHERE module = 'companies' AND is_deleted = FALSE`,
+      `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_sync_ops_ws_unsynced_seq
+        ON sync_operations (workspace_id, seq_no ASC)
+        WHERE COALESCE(drive_sync_status, 'pending') <> 'synced'`
+    ]
   }
 ];
 async function runPostgresSyncMigrations(executor) {
@@ -35702,6 +35722,28 @@ async function runPostgresSyncMigrations(executor) {
   const newlyApplied = [];
   for (const migration of POSTGRES_SYNC_MIGRATIONS) {
     if (alreadyApplied.has(migration.version)) {
+      continue;
+    }
+    if (migration.nonTransactional) {
+      await executor.withAdvisoryLock(`schema_migration_${migration.version}`, async () => {
+        const checkAgain = await executor.query(
+          "SELECT version FROM schema_migrations WHERE version = $1",
+          [migration.version]
+        );
+        if (checkAgain.rows.length > 0) {
+          return;
+        }
+        const isLivePg = executor.backendKind === "pg";
+        for (const stmt of migration.statements) {
+          const sql = isLivePg ? stmt : stmt.replace(/CREATE\s+INDEX\s+CONCURRENTLY\s+IF\s+NOT\s+EXISTS/gi, "CREATE INDEX IF NOT EXISTS");
+          await executor.query(sql);
+        }
+        await executor.query(
+          "INSERT INTO schema_migrations (version, name) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING",
+          [migration.version, migration.name]
+        );
+        newlyApplied.push(migration.version);
+      });
       continue;
     }
     await executor.transaction(async (tx) => {
@@ -37158,6 +37200,58 @@ function createPostgresSyncHub(executor, options = {}) {
       );
       return res.rows.map(mapRecordRow);
     },
+    async listRecordsByModules(workspaceId, modules, afterSeq = 0) {
+      const cleanModules = Array.from(
+        new Set(modules.map((m) => String(m || "").trim()).filter(Boolean))
+      );
+      if (cleanModules.length === 0) return [];
+      const res = await executor.query(
+        `SELECT * FROM sync_records
+         WHERE workspace_id = $1
+           AND module = ANY($2::text[])
+           AND last_seq_no > $3
+         ORDER BY last_seq_no ASC`,
+        [workspaceId, cleanModules, Math.max(0, Math.floor(afterSeq))]
+      );
+      return res.rows.map(mapRecordRow);
+    },
+    async listPaginatedRecordsByModule(params) {
+      const afterSeq = Math.max(0, Math.floor(Number(params.afterSeqNo) || 0));
+      const limit = Math.max(1, Math.min(500, Math.floor(Number(params.limit) || 200)));
+      const includeDeleted = Boolean(params.includeDeleted);
+      const ownerUid = params.ownerUid ? params.ownerUid.trim() : null;
+      const args = [params.workspaceId, params.module, afterSeq];
+      const filters = [
+        "workspace_id = $1",
+        "module = $2",
+        "last_seq_no > $3"
+      ];
+      if (!includeDeleted) {
+        filters.push("is_deleted = FALSE");
+      }
+      if (ownerUid) {
+        args.push(ownerUid);
+        filters.push(`owner_uid = $${args.length}`);
+      }
+      args.push(limit + 1);
+      const limitParam = `$${args.length}`;
+      const res = await executor.query(
+        `SELECT * FROM sync_records
+         WHERE ${filters.join(" AND ")}
+         ORDER BY last_seq_no ASC
+         LIMIT ${limitParam}`,
+        args
+      );
+      const hasMore = res.rows.length > limit;
+      const slice = hasMore ? res.rows.slice(0, limit) : res.rows;
+      const records = slice.map(mapRecordRow);
+      const nextAfterSeq = records.length > 0 ? records[records.length - 1].lastSeqNo : afterSeq;
+      return {
+        records,
+        nextAfterSeq,
+        hasMore
+      };
+    },
     async getRecordByKey(workspaceId, module, recordId) {
       const res = await executor.query(
         `SELECT * FROM sync_records
@@ -37260,6 +37354,25 @@ function createPostgresSyncHub(executor, options = {}) {
         [workspaceId]
       );
       return res.rows.map(mapConflictRow);
+    },
+    async listUnsyncedRecordKeys(workspaceId) {
+      const res = await executor.query(
+        `SELECT DISTINCT module, record_id
+         FROM sync_operations
+         WHERE workspace_id = $1
+           AND COALESCE(drive_sync_status, 'pending') <> 'synced'`,
+        [workspaceId]
+      );
+      return new Set(res.rows.map((r) => `${String(r.module)}::${String(r.record_id)}`));
+    },
+    async listOpenConflictKeys(workspaceId) {
+      const res = await executor.query(
+        `SELECT DISTINCT module, record_id
+         FROM sync_conflicts
+         WHERE workspace_id = $1 AND status = 'open'`,
+        [workspaceId]
+      );
+      return new Set(res.rows.map((r) => `${String(r.module)}::${String(r.record_id)}`));
     },
     async getConflictById(workspaceId, conflictId) {
       const res = await executor.query(
@@ -37467,6 +37580,150 @@ function createPostgresSyncHub(executor, options = {}) {
           );
         }
         return { restored: true, seqNo };
+      });
+    },
+    async fastForwardRecordFromDrive(params) {
+      const nowIso2 = new Date(nowMs()).toISOString();
+      const targetRev = Math.max(1, Math.floor(Number(params.revision) || 1));
+      const opId = `drive_ff_${params.workspaceId}_${params.module}_${params.recordId}_r${targetRev}`;
+      const updatedIso = params.updatedAtIso || nowIso2;
+      const actorLabel = params.actorName || "Google Drive Reconciliation";
+      const driveSyncStatus = params.driveSyncStatus === "pending" ? "pending" : "synced";
+      const driveVerifiedAt = driveSyncStatus === "synced" ? nowIso2 : null;
+      const payloadData = { ...params.data || {} };
+      if (!("id" in payloadData) || !payloadData.id) {
+        payloadData.id = params.recordId;
+      }
+      const isDel = Boolean(params.isDeleted);
+      const delIso = isDel ? params.deletedAtIso ?? updatedIso : null;
+      if (isDel && !("deletedAt" in payloadData)) {
+        payloadData.deletedAt = delIso;
+      } else if (!isDel && payloadData.deletedAt === null) {
+        delete payloadData.deletedAt;
+      }
+      return executor.transaction(async (tx) => {
+        const wsState = await ensureWorkspaceStateTx(tx, params.workspaceId, true);
+        const existingRes = await tx.query(
+          `SELECT current_revision, is_deleted FROM sync_records
+           WHERE workspace_id = $1 AND module = $2 AND record_id = $3
+           LIMIT 1`,
+          [params.workspaceId, params.module, params.recordId]
+        );
+        const existing = existingRes.rows[0];
+        if (!existing) {
+          return { updated: false };
+        }
+        const curRev = Number(existing.current_revision || 1);
+        if (curRev >= targetRev) {
+          return { updated: false };
+        }
+        const guards = await tx.query(
+          `SELECT
+             EXISTS (
+               SELECT 1 FROM sync_operations
+               WHERE workspace_id = $1 AND module = $2 AND record_id = $3
+                 AND COALESCE(drive_sync_status, 'pending') <> 'synced'
+             ) AS has_unsynced,
+             EXISTS (
+               SELECT 1 FROM sync_conflicts
+               WHERE workspace_id = $1 AND module = $2 AND record_id = $3
+                 AND status = 'open'
+             ) AS has_conflict`,
+          [params.workspaceId, params.module, params.recordId]
+        );
+        if (guards.rows[0]?.has_unsynced || guards.rows[0]?.has_conflict) {
+          return { updated: false };
+        }
+        const seqNo = wsState.nextSeqNo;
+        const fieldRevisions = {};
+        for (const k of Object.keys(payloadData)) {
+          fieldRevisions[k] = targetRev;
+        }
+        await tx.query(
+          `INSERT INTO sync_operations (
+             workspace_id, operation_id, seq_no, actor_uid, actor_name,
+             module, record_id, op_type, base_revision, resulting_revision,
+             payload_json, changed_fields_json, schema_version,
+             client_created_at, server_received_at, idempotency_key, status,
+             drive_sync_status, drive_verified_at
+           ) VALUES (
+             $1, $2, $3, $4, $15,
+             $5, $6, $7, $8, $9,
+             $10::jsonb, $11::jsonb, $12,
+             $13::timestamptz, $14::timestamptz, $2, 'accepted',
+             $16, $17::timestamptz
+           ) ON CONFLICT (workspace_id, operation_id) DO NOTHING`,
+          [
+            params.workspaceId,
+            opId,
+            seqNo,
+            params.actorUid,
+            params.module,
+            params.recordId,
+            isDel ? "delete" : "update",
+            curRev,
+            targetRev,
+            JSON.stringify(payloadData),
+            JSON.stringify(Object.keys(payloadData)),
+            SYNC_SCHEMA_VERSION,
+            updatedIso,
+            nowIso2,
+            actorLabel,
+            driveSyncStatus,
+            driveVerifiedAt
+          ]
+        );
+        await tx.query(
+          `UPDATE sync_records
+           SET current_revision = $4,
+               owner_uid = COALESCE(NULLIF($5, ''), owner_uid),
+               data_json = $6::jsonb,
+               field_revisions_json = $7::jsonb,
+               is_deleted = $8,
+               deleted_at = $9::timestamptz,
+               last_seq_no = $10,
+               last_operation_id = $11,
+               updated_at = $12::timestamptz
+           WHERE workspace_id = $1 AND module = $2 AND record_id = $3`,
+          [
+            params.workspaceId,
+            params.module,
+            params.recordId,
+            targetRev,
+            params.ownerUid || null,
+            JSON.stringify(payloadData),
+            JSON.stringify(fieldRevisions),
+            isDel,
+            delIso,
+            seqNo,
+            opId,
+            updatedIso
+          ]
+        );
+        if (driveSyncStatus === "pending") {
+          await tx.query(
+            `UPDATE sync_workspace_state
+             SET next_seq_no = GREATEST(next_seq_no, $2 + 1),
+                 last_accepted_seq_no = GREATEST(last_accepted_seq_no, $2),
+                 drive_sync_status = CASE
+                   WHEN drive_sync_status IN ('syncing', 'needs_reconnect') THEN drive_sync_status
+                   ELSE 'pending'
+                 END,
+                 updated_at = $3::timestamptz
+             WHERE workspace_id = $1`,
+            [params.workspaceId, seqNo, nowIso2]
+          );
+        } else {
+          await tx.query(
+            `UPDATE sync_workspace_state
+             SET next_seq_no = GREATEST(next_seq_no, $2 + 1),
+                 last_accepted_seq_no = GREATEST(last_accepted_seq_no, $2),
+                 updated_at = $3::timestamptz
+             WHERE workspace_id = $1`,
+            [params.workspaceId, seqNo, nowIso2]
+          );
+        }
+        return { updated: true, seqNo };
       });
     },
     async recordDrivePullConflict(params) {
@@ -39746,17 +40003,16 @@ function createCloudArchiveEngine(options) {
         manifest?.watermarkSeq ?? 0,
         state.lastVerifiedSeqWatermark
       );
-      const pendingOperations = await options.syncHub.listOperationsSince(
-        params.workspaceId,
-        0,
-        2e3
-      );
-      const pendingRecords = await options.syncHub.listRecordsSince(
-        params.workspaceId,
-        0
-      );
-      const nowIso2 = new Date(nowMs()).toISOString();
       const baseSnap = verifiedDoc?.snapshot ?? legacySnapshot;
+      const pendingOpsAfter = baseSnap ? Math.max(0, watermarkFloor - 1) : 0;
+      const [pendingOperations, pendingRecords] = await Promise.all([
+        options.syncHub.listOperationsSince(params.workspaceId, pendingOpsAfter, 2e3),
+        options.syncHub.listRecordsSince(
+          params.workspaceId,
+          baseSnap && watermarkFloor > 0 ? Math.max(0, watermarkFloor - 1) : 0
+        )
+      ]);
+      const nowIso2 = new Date(nowMs()).toISOString();
       const merged = applySyncRecordsOntoSnapshot({
         workspaceId: params.workspaceId,
         baselineSnapshot: baseSnap,
@@ -40237,6 +40493,7 @@ import crypto29 from "node:crypto";
 import crypto28 from "node:crypto";
 import zlib from "node:zlib";
 var PARQUET_MAGIC = Buffer.from("PAR1", "ascii");
+var DEFAULT_PARQUET_ROW_GROUP_SIZE = 5e3;
 var THRIFT_PHYSICAL_TYPE = {
   BOOLEAN: 0,
   INT64: 2,
@@ -40780,50 +41037,62 @@ function writeParquetTable(params) {
   const codec = params.codec ?? resolveDefaultParquetCodec();
   const createdBy = params.createdBy ?? "Veylo CRM ParquetWriter/2.1";
   const numRows = params.rows.length;
+  const effectiveRowGroupSize = typeof params.rowGroupSize === "number" && Number.isFinite(params.rowGroupSize) && params.rowGroupSize >= 1 ? Math.floor(params.rowGroupSize) : DEFAULT_PARQUET_ROW_GROUP_SIZE;
   const bodyParts = [PARQUET_MAGIC];
   let currentOffset = PARQUET_MAGIC.length;
-  const writtenCols = [];
-  let rowGroupTotalBytes = 0;
+  const writtenRowGroups = [];
   if (numRows > 0) {
-    for (const col of params.schema) {
-      const physicalType = logicalToPhysical(col.type);
-      const defLevels = [];
-      const nonNullValues = [];
-      for (const row of params.rows) {
-        const raw = row[col.name];
-        if (raw === null || raw === void 0) {
-          if (!col.nullable) {
-            throw new Error(`Non-nullable Parquet column "${col.name}" received null/undefined.`);
+    for (let rgStart = 0; rgStart < numRows; rgStart += effectiveRowGroupSize) {
+      const rgEnd = Math.min(numRows, rgStart + effectiveRowGroupSize);
+      const rgNumRows = rgEnd - rgStart;
+      const writtenCols = [];
+      let rowGroupTotalBytes = 0;
+      for (const col of params.schema) {
+        const physicalType = logicalToPhysical(col.type);
+        const defLevels = [];
+        const nonNullValues = [];
+        for (let rIdx = rgStart; rIdx < rgEnd; rIdx += 1) {
+          const row = params.rows[rIdx];
+          const raw = row[col.name];
+          if (raw === null || raw === void 0) {
+            if (!col.nullable) {
+              throw new Error(`Non-nullable Parquet column "${col.name}" received null/undefined.`);
+            }
+            defLevels.push(0);
+          } else {
+            defLevels.push(1);
+            nonNullValues.push(raw);
           }
-          defLevels.push(0);
-        } else {
-          defLevels.push(1);
-          nonNullValues.push(raw);
         }
+        const defBuf = col.nullable ? encodeDefinitionLevels(defLevels) : Buffer.alloc(0);
+        const valBuf = encodePlainValues(col.type, nonNullValues);
+        const uncompressedPage = Buffer.concat([defBuf, valBuf]);
+        const compressedPage = compressBlock(uncompressedPage, codec);
+        const headerBuf = writePageHeader({
+          uncompressedPageSize: uncompressedPage.length,
+          compressedPageSize: compressedPage.length,
+          numValues: rgNumRows
+        });
+        const dataPageOffset = currentOffset;
+        bodyParts.push(headerBuf, compressedPage);
+        const chunkDiskSize = headerBuf.length + compressedPage.length;
+        const chunkUncompressedSize = headerBuf.length + uncompressedPage.length;
+        currentOffset += chunkDiskSize;
+        rowGroupTotalBytes += chunkDiskSize;
+        writtenCols.push({
+          col,
+          physicalType,
+          fileOffset: dataPageOffset,
+          dataPageOffset,
+          totalUncompressedSize: chunkUncompressedSize,
+          totalCompressedSize: chunkDiskSize,
+          numValues: rgNumRows
+        });
       }
-      const defBuf = col.nullable ? encodeDefinitionLevels(defLevels) : Buffer.alloc(0);
-      const valBuf = encodePlainValues(col.type, nonNullValues);
-      const uncompressedPage = Buffer.concat([defBuf, valBuf]);
-      const compressedPage = compressBlock(uncompressedPage, codec);
-      const headerBuf = writePageHeader({
-        uncompressedPageSize: uncompressedPage.length,
-        compressedPageSize: compressedPage.length,
-        numValues: numRows
-      });
-      const dataPageOffset = currentOffset;
-      bodyParts.push(headerBuf, compressedPage);
-      const chunkDiskSize = headerBuf.length + compressedPage.length;
-      const chunkUncompressedSize = headerBuf.length + uncompressedPage.length;
-      currentOffset += chunkDiskSize;
-      rowGroupTotalBytes += chunkDiskSize;
-      writtenCols.push({
-        col,
-        physicalType,
-        fileOffset: dataPageOffset,
-        dataPageOffset,
-        totalUncompressedSize: chunkUncompressedSize,
-        totalCompressedSize: chunkDiskSize,
-        numValues: numRows
+      writtenRowGroups.push({
+        columns: writtenCols,
+        totalByteSize: rowGroupTotalBytes,
+        numRows: rgNumRows
       });
     }
   }
@@ -40850,33 +41119,35 @@ function writeParquetTable(params) {
     fw.writeStructEnd();
   }
   fw.writeI64Field(3, numRows);
-  if (numRows === 0) {
+  if (writtenRowGroups.length === 0) {
     fw.writeListFieldBegin(4, T_STRUCT, 0);
   } else {
-    fw.writeListFieldBegin(4, T_STRUCT, 1);
-    fw.writeStructBegin();
-    fw.writeListFieldBegin(1, T_STRUCT, writtenCols.length);
-    for (const wc of writtenCols) {
+    fw.writeListFieldBegin(4, T_STRUCT, writtenRowGroups.length);
+    for (const rg of writtenRowGroups) {
       fw.writeStructBegin();
-      fw.writeI64Field(2, wc.fileOffset);
-      fw.writeStructFieldBegin(3);
-      fw.writeI32Field(1, THRIFT_PHYSICAL_TYPE[wc.physicalType]);
-      fw.writeListFieldBegin(2, T_I32, 2);
-      fw.writeI32Elem(THRIFT_ENCODING_PLAIN);
-      fw.writeI32Elem(THRIFT_ENCODING_RLE);
-      fw.writeListFieldBegin(3, T_BINARY, 1);
-      fw.writeStringElem(wc.col.name);
-      fw.writeI32Field(4, THRIFT_CODEC[codec]);
-      fw.writeI64Field(5, wc.numValues);
-      fw.writeI64Field(6, wc.totalUncompressedSize);
-      fw.writeI64Field(7, wc.totalCompressedSize);
-      fw.writeI64Field(9, wc.dataPageOffset);
-      fw.writeStructEnd();
+      fw.writeListFieldBegin(1, T_STRUCT, rg.columns.length);
+      for (const wc of rg.columns) {
+        fw.writeStructBegin();
+        fw.writeI64Field(2, wc.fileOffset);
+        fw.writeStructFieldBegin(3);
+        fw.writeI32Field(1, THRIFT_PHYSICAL_TYPE[wc.physicalType]);
+        fw.writeListFieldBegin(2, T_I32, 2);
+        fw.writeI32Elem(THRIFT_ENCODING_PLAIN);
+        fw.writeI32Elem(THRIFT_ENCODING_RLE);
+        fw.writeListFieldBegin(3, T_BINARY, 1);
+        fw.writeStringElem(wc.col.name);
+        fw.writeI32Field(4, THRIFT_CODEC[codec]);
+        fw.writeI64Field(5, wc.numValues);
+        fw.writeI64Field(6, wc.totalUncompressedSize);
+        fw.writeI64Field(7, wc.totalCompressedSize);
+        fw.writeI64Field(9, wc.dataPageOffset);
+        fw.writeStructEnd();
+        fw.writeStructEnd();
+      }
+      fw.writeI64Field(2, rg.totalByteSize);
+      fw.writeI64Field(3, rg.numRows);
       fw.writeStructEnd();
     }
-    fw.writeI64Field(2, rowGroupTotalBytes);
-    fw.writeI64Field(3, numRows);
-    fw.writeStructEnd();
   }
   const kvEntries = Object.entries(params.keyValueMetadata || {});
   if (kvEntries.length > 0) {
@@ -40900,7 +41171,8 @@ function writeParquetTable(params) {
     sha256,
     sizeBytes: bytes.byteLength,
     numRows,
-    codec
+    codec,
+    rowGroupCount: writtenRowGroups.length
   };
 }
 function isParquetBuffer(raw) {
@@ -41119,7 +41391,8 @@ function readParquetTable(raw) {
       codec: detectedCodec,
       schema,
       keyValueMetadata,
-      createdBy
+      createdBy,
+      rowGroupCount: rowGroups.length
     },
     rows,
     sha256: crypto28.createHash("sha256").update(buf).digest("hex"),
@@ -41411,6 +41684,7 @@ function createStage2DriveSyncEngine(options) {
   const autoCacheEvictionEnabled = options.autoCacheEvictionEnabled ?? resolveStage2CacheEvictionEnabled();
   const workerId = options.workerId || `s2_${process.pid}_${crypto29.randomBytes(6).toString("hex")}`;
   const localLocks = /* @__PURE__ */ new Map();
+  const idleTimers = /* @__PURE__ */ new Map();
   let pollerTimer = null;
   let runningCycle = false;
   let lastCycleStartedAt = null;
@@ -41992,7 +42266,7 @@ Content-Type: ${params.contentType}\r
     const [conn, wsStateRes, opsCountsRes, collections, nextRetryRes] = await Promise.all([
       options.repository.getConnection(workspaceId),
       options.executor.query(
-        `SELECT last_accepted_seq_no, drive_sync_status, drive_last_synced_seq,
+        `SELECT last_accepted_seq_no, last_accepted_change_at, drive_sync_status, drive_last_synced_seq,
                 drive_next_retry_at, drive_last_error, last_verified_at
          FROM sync_workspace_state
          WHERE workspace_id = $1`,
@@ -42070,6 +42344,8 @@ Content-Type: ${params.contentType}\r
     const minRetryRaw = nextRetryRes.rows[0]?.min_retry;
     const derivedNextRetry = minRetryRaw ? minRetryRaw instanceof Date ? minRetryRaw.toISOString() : new Date(String(minRetryRaw)).toISOString() : !scopeUid && wsRow?.drive_next_retry_at ? new Date(String(wsRow.drive_next_retry_at)).toISOString() : null;
     const scopedLastError = scopeUid ? collections.find((c) => c.lastError)?.lastError ?? (reconnectRequired ? conn?.lastError ?? null : null) : wsRow?.drive_last_error ?? conn?.lastError ?? null;
+    const lastAcceptedChangeMs = wsRow?.last_accepted_change_at ? new Date(String(wsRow.last_accepted_change_at)).getTime() : NaN;
+    const scheduledPersistenceAt = (counts.pending > 0 || !scopeUid && lastAcceptedSeqNo > lastSyncedSeqNo) && Number.isFinite(lastAcceptedChangeMs) ? new Date(lastAcceptedChangeMs + defaultIdleCacheReleaseMs).toISOString() : null;
     return {
       workspaceId,
       postgresStatus: "available",
@@ -42083,6 +42359,8 @@ Content-Type: ${params.contentType}\r
       syncedOpsCount: counts.synced,
       lastVerifiedDriveSaveAt: latestVerified,
       nextRetryAt: derivedNextRetry,
+      scheduledPersistenceAt,
+      inactivityIdleMinutes: Math.max(1, Math.round(defaultIdleCacheReleaseMs / 6e4)),
       lastError: scopedLastError,
       parquetCodec: codec,
       collections
@@ -42095,15 +42373,21 @@ Content-Type: ${params.contentType}\r
     async getDriveSyncStatus(workspaceId, opts) {
       return getStatusInternal(workspaceId, opts);
     },
-    async listWorkspacesWithPendingDriveSync(limit = 25) {
-      const nowIso2 = new Date(nowMs()).toISOString();
+    async listWorkspacesWithPendingDriveSync(limit = 25, idleMs = defaultIdleCacheReleaseMs) {
+      const currentMs = nowMs();
+      const nowIso2 = new Date(currentMs).toISOString();
+      const idleCutoffIso = new Date(currentMs - Math.max(1, idleMs)).toISOString();
       const res = await options.executor.query(
         `SELECT DISTINCT o.workspace_id
          FROM sync_operations o
          INNER JOIN workspace_drive_connections c ON c.workspace_id = o.workspace_id
+         LEFT JOIN sync_workspace_state s ON s.workspace_id = o.workspace_id
          WHERE c.connection_status IN ('ready', 'connected')
            AND (
-             COALESCE(o.drive_sync_status, 'pending') = 'pending'
+             (
+               COALESCE(o.drive_sync_status, 'pending') = 'pending'
+               AND COALESCE(s.last_accepted_change_at, o.server_received_at) <= $4::timestamptz
+             )
              OR (
                o.drive_sync_status = 'failed'
                AND o.drive_sync_attempts < $3::integer
@@ -42116,7 +42400,7 @@ Content-Type: ${params.contentType}\r
            )
          ORDER BY o.workspace_id ASC
          LIMIT $2`,
-        [nowIso2, Math.max(1, Math.min(100, limit)), maxRetryAttempts]
+        [nowIso2, Math.max(1, Math.min(100, limit)), maxRetryAttempts, idleCutoffIso]
       );
       return res.rows.map((r) => String(r.workspace_id));
     },
@@ -43205,9 +43489,38 @@ Content-Type: ${params.contentType}\r
                 payload: op.payload
               });
             }
-            const mergedEntries = Array.from(byOpId.values()).sort(
+            const allMergedEntries = Array.from(byOpId.values()).sort(
               (a, b) => Number(a.seqNo || 0) - Number(b.seqNo || 0)
             );
+            const compactionTailSize = typeof options.journalCompactionTailSize === "number" && Number.isFinite(options.journalCompactionTailSize) && options.journalCompactionTailSize >= 0 ? Math.floor(options.journalCompactionTailSize) : 200;
+            const compactionWatermarkSeq = Math.max(
+              groupWatermarkSeq,
+              existingCol?.lastSyncedSeq ?? 0
+            );
+            const claimedOpIdSet = new Set(claimedOps.map((o) => o.operationId));
+            let mergedEntries = allMergedEntries;
+            if (allMergedEntries.length > compactionTailSize && compactionWatermarkSeq > 0) {
+              const mustKeepIds = /* @__PURE__ */ new Set();
+              const olderEntries = [];
+              for (const entry of allMergedEntries) {
+                const opId = typeof entry.operationId === "string" ? entry.operationId : "";
+                const entrySeq = Number(entry.seqNo || 0);
+                if (entrySeq > compactionWatermarkSeq || opId && claimedOpIdSet.has(opId)) {
+                  if (opId) mustKeepIds.add(opId);
+                } else {
+                  olderEntries.push(entry);
+                }
+              }
+              const tailToKeep = compactionTailSize > 0 ? olderEntries.slice(Math.max(0, olderEntries.length - compactionTailSize)) : [];
+              for (const entry of tailToKeep) {
+                const opId = typeof entry.operationId === "string" ? entry.operationId : "";
+                if (opId) mustKeepIds.add(opId);
+              }
+              mergedEntries = allMergedEntries.filter((entry) => {
+                const opId = typeof entry.operationId === "string" ? entry.operationId : "";
+                return opId ? mustKeepIds.has(opId) : false;
+              });
+            }
             const journalText = mergedEntries.map((e) => JSON.stringify(e)).join("\n");
             const journalBytes = Buffer.from(journalText ? `${journalText}
 ` : "", "utf8");
@@ -43813,6 +44126,38 @@ Content-Type: ${params.contentType}\r
           }
           return buf;
         };
+        const pgModuleCache = /* @__PURE__ */ new Map();
+        const reportedOnlyInPgKeys = /* @__PURE__ */ new Set();
+        const [unsyncedRecordKeys, openConflictRecordKeys] = await Promise.all([
+          options.syncHub.listUnsyncedRecordKeys(workspaceId),
+          options.syncHub.listOpenConflictKeys(workspaceId)
+        ]);
+        const getPgModuleMap = async (collectionName, fallbackOwnerUid) => {
+          const cached = pgModuleCache.get(collectionName);
+          if (cached) return cached;
+          const pgRes = await options.executor.query(
+            `SELECT record_id, current_revision, owner_uid, data_json, is_deleted, deleted_at, last_operation_id
+             FROM sync_records
+             WHERE workspace_id = $1 AND module = $2`,
+            [workspaceId, collectionName]
+          );
+          const pgMap = /* @__PURE__ */ new Map();
+          for (const r of pgRes.rows) {
+            const data = safeParseJsonObject(r.data_json);
+            const recOwner = r.owner_uid ? String(r.owner_uid) : fallbackOwnerUid;
+            pgMap.set(String(r.record_id), {
+              revision: Number(r.current_revision || 1),
+              ownerUid: recOwner,
+              data,
+              isDeleted: Boolean(r.is_deleted),
+              deletedAt: r.deleted_at instanceof Date ? r.deleted_at.toISOString() : r.deleted_at ? String(r.deleted_at) : null,
+              lastOpId: String(r.last_operation_id || "pg"),
+              hash: canonicalDataHash(data)
+            });
+          }
+          pgModuleCache.set(collectionName, pgMap);
+          return pgMap;
+        };
         const reconcileRecordMap = async (p) => {
           const report = {
             ownerUid: p.fallbackOwnerUid,
@@ -43826,31 +44171,13 @@ Content-Type: ${params.contentType}\r
             conflictCount: 0,
             tombstonesPreservedCount: 0
           };
-          const pgRes = await options.executor.query(
-            `SELECT record_id, current_revision, owner_uid, data_json, is_deleted, deleted_at, last_operation_id
-             FROM sync_records
-             WHERE workspace_id = $1 AND module = $2`,
-            [workspaceId, p.collectionName]
-          );
-          const pgMap = /* @__PURE__ */ new Map();
-          for (const r of pgRes.rows) {
-            const data = safeParseJsonObject(r.data_json);
-            const recOwner = r.owner_uid ? String(r.owner_uid) : p.fallbackOwnerUid;
-            pgMap.set(String(r.record_id), {
-              revision: Number(r.current_revision || 1),
-              ownerUid: recOwner,
-              data,
-              isDeleted: Boolean(r.is_deleted),
-              deletedAt: r.deleted_at instanceof Date ? r.deleted_at.toISOString() : r.deleted_at ? String(r.deleted_at) : null,
-              lastOpId: String(r.last_operation_id || "pg"),
-              hash: canonicalDataHash(data)
-            });
-          }
+          const pgMap = await getPgModuleMap(p.collectionName, p.fallbackOwnerUid);
           const seenIds = /* @__PURE__ */ new Set();
           for (const driveRec of p.driveRecords.values()) {
             const recId = driveRec.recordId;
             if (!recId) continue;
             seenIds.add(recId);
+            const recKey = `${p.collectionName}::${recId}`;
             const pg2 = pgMap.get(recId);
             const isStage1Source = p.sourceKind.startsWith("stage1_");
             const restoreDriveSyncStatus = isStage1Source ? "pending" : "synced";
@@ -43870,6 +44197,15 @@ Content-Type: ${params.contentType}\r
                     isDeleted: true,
                     deletedAtIso: driveRec.deletedAt || driveRec.updatedAt,
                     driveSyncStatus: restoreDriveSyncStatus
+                  });
+                  pgMap.set(recId, {
+                    revision: driveRec.revision,
+                    ownerUid: driveRec.ownerUid,
+                    data: driveRec.data,
+                    isDeleted: true,
+                    deletedAt: driveRec.deletedAt || driveRec.updatedAt,
+                    lastOpId: `drive_restore_${recId}`,
+                    hash: canonicalDataHash(driveRec.data)
                   });
                 }
                 report.tombstonesPreservedCount += 1;
@@ -43900,6 +44236,15 @@ Content-Type: ${params.contentType}\r
                 if (restoreRes.restored) {
                   report.restoredCount += 1;
                   result.restoredCount += 1;
+                  pgMap.set(recId, {
+                    revision: driveRec.revision,
+                    ownerUid: driveRec.ownerUid,
+                    data: driveRec.data,
+                    isDeleted: false,
+                    deletedAt: null,
+                    lastOpId: `drive_restore_${recId}`,
+                    hash: canonicalDataHash(driveRec.data)
+                  });
                   if (isStage1Source) {
                     result.stage1ScheduledForStage2Count += 1;
                   }
@@ -43911,6 +44256,8 @@ Content-Type: ${params.contentType}\r
               continue;
             }
             const driveHash = canonicalDataHash(driveRec.data);
+            const hasLocalUnsynced = unsyncedRecordKeys.has(recKey);
+            const hasOpenConflict = openConflictRecordKeys.has(recKey);
             if (pg2.isDeleted) {
               if (driveRec.isDeleted) {
                 report.tombstonesPreservedCount += 1;
@@ -43942,6 +44289,7 @@ Content-Type: ${params.contentType}\r
                     pgOwnerUid: pg2.ownerUid,
                     isDeleteConflict: true
                   });
+                  openConflictRecordKeys.add(recKey);
                   result.conflictsCreated.push(confRes.conflict);
                 }
               } else {
@@ -43970,6 +44318,38 @@ Content-Type: ${params.contentType}\r
                   driveRevision: driveRec.revision,
                   pgRevision: pg2.revision
                 });
+                if (!hasLocalUnsynced && !hasOpenConflict && applyMode === "apply") {
+                  const ffRes = await options.syncHub.fastForwardRecordFromDrive({
+                    workspaceId,
+                    module: p.collectionName,
+                    recordId: recId,
+                    ownerUid: driveRec.ownerUid,
+                    revision: driveRec.revision,
+                    data: driveRec.data,
+                    actorUid: params.actorUid,
+                    actorName: isStage1Source ? "Stage 1 Archive Recovery" : "Google Drive Reconciliation",
+                    updatedAtIso: driveRec.updatedAt,
+                    isDeleted: true,
+                    deletedAtIso: driveRec.deletedAt || driveRec.updatedAt,
+                    driveSyncStatus: restoreDriveSyncStatus
+                  });
+                  if (ffRes.updated) {
+                    report.restoredCount += 1;
+                    result.restoredCount += 1;
+                    report.tombstonesPreservedCount += 1;
+                    result.tombstonesPreservedCount += 1;
+                    pgMap.set(recId, {
+                      revision: driveRec.revision,
+                      ownerUid: driveRec.ownerUid,
+                      data: driveRec.data,
+                      isDeleted: true,
+                      deletedAt: driveRec.deletedAt || driveRec.updatedAt,
+                      lastOpId: `drive_ff_${recId}`,
+                      hash: driveHash
+                    });
+                    continue;
+                  }
+                }
                 report.conflictCount += 1;
                 result.conflictCount += 1;
                 if (applyMode === "apply") {
@@ -43985,6 +44365,7 @@ Content-Type: ${params.contentType}\r
                     pgOwnerUid: pg2.ownerUid,
                     isDeleteConflict: true
                   });
+                  openConflictRecordKeys.add(recKey);
                   result.conflictsCreated.push(confRes.conflict);
                 }
               } else {
@@ -44013,6 +44394,63 @@ Content-Type: ${params.contentType}\r
             } else if (driveRec.revision === pg2.revision && driveHash === pg2.hash) {
               report.skippedIdenticalCount += 1;
               result.skippedIdenticalCount += 1;
+            } else if (driveRec.revision > pg2.revision && !hasLocalUnsynced && !hasOpenConflict) {
+              result.newerInDrive.push({
+                module: p.collectionName,
+                recordId: recId,
+                ownerUid: pg2.ownerUid,
+                driveRevision: driveRec.revision,
+                pgRevision: pg2.revision
+              });
+              if (applyMode === "apply") {
+                const ffRes = await options.syncHub.fastForwardRecordFromDrive({
+                  workspaceId,
+                  module: p.collectionName,
+                  recordId: recId,
+                  ownerUid: driveRec.ownerUid,
+                  revision: driveRec.revision,
+                  data: driveRec.data,
+                  actorUid: params.actorUid,
+                  actorName: isStage1Source ? "Stage 1 Archive Recovery" : "Google Drive Reconciliation",
+                  updatedAtIso: driveRec.updatedAt,
+                  isDeleted: false,
+                  deletedAtIso: null,
+                  driveSyncStatus: restoreDriveSyncStatus
+                });
+                if (ffRes.updated) {
+                  report.restoredCount += 1;
+                  result.restoredCount += 1;
+                  pgMap.set(recId, {
+                    revision: driveRec.revision,
+                    ownerUid: driveRec.ownerUid,
+                    data: driveRec.data,
+                    isDeleted: false,
+                    deletedAt: null,
+                    lastOpId: `drive_ff_${recId}`,
+                    hash: driveHash
+                  });
+                  if (isStage1Source) {
+                    result.stage1ScheduledForStage2Count += 1;
+                  }
+                } else {
+                  report.conflictCount += 1;
+                  result.conflictCount += 1;
+                  const confRes = await options.syncHub.recordDrivePullConflict({
+                    workspaceId,
+                    module: p.collectionName,
+                    recordId: recId,
+                    driveRevision: driveRec.revision,
+                    driveData: driveRec.data,
+                    driveOwnerUid: driveRec.ownerUid,
+                    pgData: pg2.data,
+                    pgOpId: pg2.lastOpId,
+                    pgOwnerUid: pg2.ownerUid,
+                    isDeleteConflict: false
+                  });
+                  openConflictRecordKeys.add(recKey);
+                  result.conflictsCreated.push(confRes.conflict);
+                }
+              }
             } else {
               result.newerInDrive.push({
                 module: p.collectionName,
@@ -44036,12 +44474,15 @@ Content-Type: ${params.contentType}\r
                   pgOwnerUid: pg2.ownerUid,
                   isDeleteConflict: false
                 });
+                openConflictRecordKeys.add(recKey);
                 result.conflictsCreated.push(confRes.conflict);
               }
             }
           }
           for (const [recId, pg2] of pgMap.entries()) {
-            if (!seenIds.has(recId) && (p.isSingletonCollection || pg2.ownerUid === p.fallbackOwnerUid)) {
+            const pgKey = `${p.collectionName}::${recId}`;
+            if (!seenIds.has(recId) && !reportedOnlyInPgKeys.has(pgKey) && (p.isSingletonCollection || p.includeAllOwnersInPgOnly || pg2.ownerUid === p.fallbackOwnerUid)) {
+              reportedOnlyInPgKeys.add(pgKey);
               result.onlyInPostgres.push({
                 module: p.collectionName,
                 recordId: recId,
@@ -44055,6 +44496,7 @@ Content-Type: ${params.contentType}\r
         const targets = [];
         const seenTargetKeys = /* @__PURE__ */ new Set();
         const coveredStage2RecordKeys = /* @__PURE__ */ new Set();
+        const failedStage2Modules = /* @__PURE__ */ new Set();
         const allCols = await options.repository.listCollectionSyncsForWorkspace(
           workspaceId,
           isAdmin ? void 0 : params.actorUid
@@ -44299,6 +44741,7 @@ Content-Type: ${params.contentType}\r
             });
             result.collections.push(report);
           } catch (err) {
+            failedStage2Modules.add(target.collectionName);
             const safeMsg = redactSecretsForLog(err instanceof Error ? err.message : String(err));
             if (err instanceof Stage2DriveAuthError || /\b401\b|expired|revoked/i.test(safeMsg)) {
               result.reconnectRequired = true;
@@ -44324,7 +44767,7 @@ Content-Type: ${params.contentType}\r
             });
           }
         }
-        if (canTryLegacyWithoutStage2 && options.loadStage1ArchiveSnapshot && !result.reconnectRequired) {
+        if (canTryLegacyWithoutStage2 && options.loadStage1ArchiveSnapshot && !result.reconnectRequired && failedStage2Modules.size === 0) {
           try {
             const stage1 = await options.loadStage1ArchiveSnapshot(workspaceId);
             if (stage1 && stage1.snapshot) {
@@ -44343,7 +44786,7 @@ Content-Type: ${params.contentType}\r
               }
               const stage1Modules = /* @__PURE__ */ new Map();
               const pushStage1Item = (moduleName, recordId, itemData, isDeleted = false, deletedAt = null, revision = 1) => {
-                if (!recordId || coveredStage2RecordKeys.has(`${moduleName}::${recordId}`)) {
+                if (!recordId || failedStage2Modules.has(moduleName) || coveredStage2RecordKeys.has(`${moduleName}::${recordId}`)) {
                   return;
                 }
                 let modMap = stage1Modules.get(moduleName);
@@ -44401,7 +44844,9 @@ Content-Type: ${params.contentType}\r
                 }
               }
               for (const t of stage1.tombstones || []) {
-                if (coveredStage2RecordKeys.has(`${t.module}::${t.recordId}`)) continue;
+                if (failedStage2Modules.has(t.module) || coveredStage2RecordKeys.has(`${t.module}::${t.recordId}`)) {
+                  continue;
+                }
                 const modMap = stage1Modules.get(t.module);
                 if (!modMap || !modMap.has(t.recordId)) {
                   pushStage1Item(
@@ -44420,7 +44865,8 @@ Content-Type: ${params.contentType}\r
                   collectionName: modName,
                   fallbackOwnerUid: params.actorUid,
                   driveRecords,
-                  isSingletonCollection: true,
+                  isSingletonCollection: WORKSPACE_SINGLETON_MODULES.has(modName),
+                  includeAllOwnersInPgOnly: true,
                   sourceKind: stage1.source
                 });
                 result.collections.push(report);
@@ -44478,6 +44924,28 @@ Content-Type: ${params.contentType}\r
           }
         }
         result.upToDate = result.restoredCount === 0 && result.conflictCount === 0 && result.errors.length === 0 && result.missingFiles.length === 0 && result.checksumFailures.length === 0 && result.folderIdentityErrors.length === 0 && !(result.verifiedArchiveExists && !result.stage1FallbackUsed && params.includeLegacyStage1 !== false);
+        if (applyMode === "apply" && isAdmin && result.restoredCount > 0 && result.errors.length === 0) {
+          const opsCheck = await options.executor.query(
+            `SELECT COUNT(*) AS unsynced_cnt
+             FROM sync_operations
+             WHERE workspace_id = $1
+               AND COALESCE(drive_sync_status, 'pending') <> 'synced'`,
+            [workspaceId]
+          );
+          if (Number(opsCheck.rows[0]?.unsynced_cnt ?? 0) === 0) {
+            await options.executor.query(
+              `UPDATE sync_workspace_state
+               SET drive_last_synced_seq = GREATEST(drive_last_synced_seq, last_accepted_seq_no),
+                   drive_sync_status = CASE
+                     WHEN drive_sync_status IN ('pending', 'idle') THEN 'synced'
+                     ELSE drive_sync_status
+                   END,
+                   updated_at = NOW()
+               WHERE workspace_id = $1`,
+              [workspaceId]
+            );
+          }
+        }
         await finalizeAudit(
           result.errors.length > 0 ? "completed_with_errors" : "completed",
           result.errors[0]?.error ?? null
@@ -44522,6 +44990,8 @@ Content-Type: ${params.contentType}\r
         schedulerActive: pollerTimer !== null,
         runningCycle,
         pollIntervalMs,
+        idlePersistenceMs: defaultIdleCacheReleaseMs,
+        pendingIdleTimersCount: idleTimers.size,
         lastCycleStartedAt,
         lastCycleSucceededAt,
         lastCycleFailedAt,
@@ -44530,6 +45000,9 @@ Content-Type: ${params.contentType}\r
         lastCacheReleaseFailedAt,
         lastCacheReleaseErrorCode
       };
+    },
+    isAutoCacheEvictionEnabled() {
+      return autoCacheEvictionEnabled;
     },
     async listWorkspacesEligibleForCacheRelease(limit = 20, idleMs = defaultIdleCacheReleaseMs) {
       const cutoffIso = new Date(nowMs() - Math.max(1, idleMs)).toISOString();
@@ -45485,15 +45958,26 @@ Content-Type: ${params.contentType}\r
         clearInterval(pollerTimer);
         pollerTimer = null;
       }
+      for (const timer of idleTimers.values()) {
+        clearTimeout(timer);
+      }
+      idleTimers.clear();
     },
     nudgeWorkspaceSync(workspaceId) {
       if (!pollerTimer) return;
       const targetId = String(workspaceId || "").trim();
       if (!targetId) return;
+      const existing = idleTimers.get(targetId);
+      if (existing) {
+        clearTimeout(existing);
+      }
+      const delayMs = Math.min(Math.max(1, defaultIdleCacheReleaseMs), 2147483647);
       const timer = setTimeout(() => {
-        void this.syncWorkspaceNow({ workspaceId: targetId }).catch(() => void 0);
-      }, 0);
+        idleTimers.delete(targetId);
+        void this.runPendingSyncCycle().catch(() => void 0);
+      }, delayMs);
       timer.unref?.();
+      idleTimers.set(targetId, timer);
     }
   };
 }
@@ -45871,11 +46355,20 @@ function createSyncApiRouter(deps) {
       let visibleConflicts = conflicts;
       if (!isAdmin && conflicts.length > 0) {
         const directVisMode = await resolveStaffVisibilityModeDirect(ready.syncHub, workspaceId);
-        const targetRecs = directVisMode === "assigned" ? await ready.syncHub.listRecordsSince(workspaceId, 0) : await ready.syncHub.getRecordsByKeys(
+        const hasHistoryConflict = conflicts.some((c) => c.module === "crmHistory");
+        const targetRecs = directVisMode === "assigned" && hasHistoryConflict ? await ready.syncHub.listRecordsByModules(workspaceId, [
+          "workspace",
+          "companies",
+          "contacts",
+          "deals",
+          "activities",
+          "quotes",
+          "crmHistory"
+        ]) : await ready.syncHub.getRecordsByKeys(
           workspaceId,
           conflicts.map((c) => ({ module: c.module, recordId: c.recordId }))
         );
-        const visMode = directVisMode === "assigned" ? await resolveStaffVisibilityMode(workspaceId, targetRecs) : directVisMode;
+        const visMode = directVisMode;
         const visibleIdsByKind = visMode === "assigned" ? buildVisibleIdsByKindFromRecords(
           targetRecs,
           {
@@ -45937,6 +46430,84 @@ function createSyncApiRouter(deps) {
       });
     } catch (err) {
       handleSyncRouteError(res, err, "Unable to read workspace sync status.");
+    }
+  });
+  router.get("/api/workspaces/:workspaceId/sync/records", async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || "").trim();
+    if (!deps.isValidWorkspaceId(workspaceId)) {
+      res.status(400).json({ error: "Invalid workspaceId format." });
+      return;
+    }
+    const moduleName = typeof req.query.module === "string" ? req.query.module.trim() : "";
+    if (!moduleName || !ALLOWED_SYNC_MODULES.has(moduleName)) {
+      res.status(400).json({ error: "Invalid or missing CRM sync module." });
+      return;
+    }
+    const afterSeqRaw = typeof req.query.afterSeq === "string" ? Number(req.query.afterSeq) : 0;
+    const limitRaw = typeof req.query.limit === "string" ? Number(req.query.limit) : 200;
+    const includeDeleted = req.query.includeDeleted === "true" || req.query.includeDeleted === "1";
+    const auth2 = await deps.verifyWorkspaceCaller(req, res, workspaceId, {
+      requireActivePass: false
+    });
+    if (!auth2) return;
+    const ready = getReadySyncDeps(res);
+    if (!ready) return;
+    const isAdmin = isCallerAdmin2({
+      role: auth2.teamCaller.role,
+      isMaster: auth2.teamCaller.isMaster
+    });
+    if (!isAdmin && STAFF_PRIVILEGED_ADMIN_ONLY_MODULES.has(moduleName)) {
+      res.status(403).json({
+        error: `Forbidden: only Company Admins may list ${moduleName} records.`
+      });
+      return;
+    }
+    try {
+      const page = await ready.syncHub.listPaginatedRecordsByModule({
+        workspaceId,
+        module: moduleName,
+        afterSeqNo: Number.isFinite(afterSeqRaw) ? afterSeqRaw : 0,
+        limit: Number.isFinite(limitRaw) ? limitRaw : 200,
+        includeDeleted
+      });
+      if (isAdmin) {
+        res.json({
+          ok: true,
+          module: moduleName,
+          records: page.records,
+          nextAfterSeq: page.nextAfterSeq,
+          hasMore: page.hasMore
+        });
+        return;
+      }
+      const visMode = await resolveStaffVisibilityModeDirect(ready.syncHub, workspaceId);
+      const callerCtx = {
+        uid: auth2.caller.uid,
+        role: auth2.teamCaller.role,
+        isMaster: auth2.teamCaller.isMaster,
+        staffVisibilityMode: visMode
+      };
+      const visibleRecords = page.records.filter((rec) => {
+        if (moduleName === "teamNotifications") {
+          return (getNotificationRecipientUid(rec.data) || rec.ownerUid) === auth2.caller.uid;
+        }
+        if (visMode === "assigned" && STAFF_ASSIGNED_RESTRICTED_MODULES.has(moduleName)) {
+          return isRecordDataAccessibleToCaller(rec.module, rec.data, callerCtx, rec.ownerUid);
+        }
+        return true;
+      }).map((rec) => ({
+        ...rec,
+        data: stripPrivateNoteFields(rec.data)
+      }));
+      res.json({
+        ok: true,
+        module: moduleName,
+        records: visibleRecords,
+        nextAfterSeq: page.nextAfterSeq,
+        hasMore: page.hasMore
+      });
+    } catch (err) {
+      handleSyncRouteError(res, err, "Failed to load paginated CRM records.");
     }
   });
   router.get("/api/workspaces/:workspaceId/sync/diagnostics", async (req, res) => {
@@ -46166,7 +46737,14 @@ function createSyncApiRouter(deps) {
       if (result.status === "accepted") {
         const sseStarted = performance.now();
         if (op.module === "workspace" && typeof ready.sseBroker?.getConnectedCount === "function" && ready.sseBroker.getConnectedCount(workspaceId) > 0) {
-          const latestRecs = await ready.syncHub.listRecordsSince(workspaceId, 0);
+          const latestRecs = await ready.syncHub.listRecordsByModules(workspaceId, [
+            "workspace",
+            "companies",
+            "contacts",
+            "deals",
+            "activities",
+            "quotes"
+          ]);
           const nextVisMode = await resolveStaffVisibilityMode(workspaceId, latestRecs);
           ready.sseBroker.refreshWorkspaceClientVisibility(
             workspaceId,
@@ -47269,8 +47847,23 @@ function createSyncApiRouter(deps) {
           role: auth2.teamCaller.role,
           isMaster: auth2.teamCaller.isMaster
         });
-        const allRecs = await ready.syncHub.listRecordsSince(workspaceId, 0);
-        const visMode = await resolveStaffVisibilityMode(workspaceId, allRecs);
+        const hasSseListeners = typeof ready.sseBroker?.getConnectedCount === "function" && ready.sseBroker.getConnectedCount(workspaceId) > 0;
+        const needsLinkGraphForConflict = !isAdmin || conflict.module === "workspace" && hasSseListeners;
+        const linkModules = Array.from(
+          /* @__PURE__ */ new Set([
+            "workspace",
+            "companies",
+            "contacts",
+            "deals",
+            "activities",
+            "quotes",
+            conflict.module
+          ])
+        );
+        const allRecs = needsLinkGraphForConflict ? await ready.syncHub.listRecordsByModules(workspaceId, linkModules) : await ready.syncHub.getRecordsByKeys(workspaceId, [
+          { module: conflict.module, recordId: conflict.recordId }
+        ]);
+        const visMode = needsLinkGraphForConflict ? await resolveStaffVisibilityMode(workspaceId, allRecs) : await resolveStaffVisibilityModeDirect(ready.syncHub, workspaceId);
         const existingRec = allRecs.find((r) => r.module === conflict.module && r.recordId === conflict.recordId) ?? null;
         const visibleIdsByKind = !isAdmin ? buildVisibleIdsByKindFromRecords(
           allRecs,
@@ -47435,17 +48028,24 @@ function createSyncApiRouter(deps) {
       }
       const rawCursor = (typeof req.headers["last-event-id"] === "string" ? req.headers["last-event-id"] : "") || (typeof req.query.cursor === "string" ? req.query.cursor : "");
       const cursorSeq = rawCursor.trim() !== "" && Number.isFinite(Number(rawCursor)) ? Math.max(0, Math.floor(Number(rawCursor))) : 0;
-      const [summary, replayOps, allWsRecs, openConflicts] = await Promise.all([
-        ready.syncHub.getWorkspaceStatusSummary(workspaceId),
-        ready.syncHub.listOperationsSince(workspaceId, cursorSeq, 500),
-        ready.syncHub.listRecordsSince(workspaceId, 0),
-        ready.syncHub.listOpenConflicts(workspaceId)
-      ]);
-      const visMode = await resolveStaffVisibilityMode(workspaceId, allWsRecs);
       const isStreamAdmin = isCallerAdmin2({
         role: verified.role,
         isMaster: verified.isMaster
       });
+      const [summary, replayOps, allWsRecs, openConflicts] = await Promise.all([
+        ready.syncHub.getWorkspaceStatusSummary(workspaceId),
+        ready.syncHub.listOperationsSince(workspaceId, cursorSeq, 500),
+        isStreamAdmin ? Promise.resolve([]) : ready.syncHub.listRecordsByModules(workspaceId, [
+          "workspace",
+          "companies",
+          "contacts",
+          "deals",
+          "activities",
+          "quotes"
+        ]),
+        ready.syncHub.listOpenConflicts(workspaceId)
+      ]);
+      const visMode = isStreamAdmin ? await resolveStaffVisibilityModeDirect(ready.syncHub, workspaceId) : await resolveStaffVisibilityMode(workspaceId, allWsRecs);
       const visibleRecordIdsByKind = !isStreamAdmin ? buildVisibleIdsByKindFromRecords(
         allWsRecs,
         {
@@ -47466,6 +48066,13 @@ function createSyncApiRouter(deps) {
       let filteredOpenConflictCount = summary.openConflictCount;
       if (!isStreamAdmin) {
         const recMap = new Map(allWsRecs.map((r) => [`${r.module}::${r.recordId}`, r]));
+        const missingConflictKeys = openConflicts.filter((c) => !recMap.has(`${c.module}::${c.recordId}`)).map((c) => ({ module: c.module, recordId: c.recordId }));
+        if (missingConflictKeys.length > 0) {
+          const extraRecs = await ready.syncHub.getRecordsByKeys(workspaceId, missingConflictKeys);
+          for (const r of extraRecs) {
+            recMap.set(`${r.module}::${r.recordId}`, r);
+          }
+        }
         filteredOpenConflictCount = openConflicts.filter(
           (c) => Boolean(
             sanitizeConflictForCaller(

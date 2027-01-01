@@ -427,6 +427,7 @@ describe('Veylo CRM Master Remediation — Phase 4 Comprehensive Acceptance Suit
     idleCacheReleaseMs?: number;
     autoCacheEvictionEnabled?: boolean;
     journalCompactionTailSize?: number;
+    loadStage1ArchiveSnapshot?: Parameters<typeof createStage2DriveSyncEngine>[0]['loadStage1ArchiveSnapshot'];
   }) =>
     createStage2DriveSyncEngine({
       executor,
@@ -439,6 +440,7 @@ describe('Veylo CRM Master Remediation — Phase 4 Comprehensive Acceptance Suit
       idleCacheReleaseMs: extra?.idleCacheReleaseMs,
       autoCacheEvictionEnabled: extra?.autoCacheEvictionEnabled ?? false,
       journalCompactionTailSize: extra?.journalCompactionTailSize,
+      loadStage1ArchiveSnapshot: extra?.loadStage1ArchiveSnapshot,
     });
 
   beforeAll(async () => {
@@ -1226,9 +1228,9 @@ describe('Veylo CRM Master Remediation — Phase 4 Comprehensive Acceptance Suit
 
     // 3. Transient failure clears, retry succeeds cleanly
     shouldFail503 = false;
-    await controller.retryRestore();
+    await controller.initializeAndRestore();
     expect(controller.isPostgresAvailable()).toBe(true);
-    expect(controller.hasCompletedInitialSyncRestore()).toBe(true);
+    expect(controller.hasInitialRestoreCompleted()).toBe(true);
   });
 
   // ==========================================
@@ -1278,7 +1280,9 @@ describe('Veylo CRM Master Remediation — Phase 4 Comprehensive Acceptance Suit
     });
 
     // Seed local revision 3 (newer than remote's rev 2)
-    controller.seedRecordRevisions({ 'contacts::con_live_1': 3 });
+    controller.registerConfirmedRecords([
+      { module: 'contacts', recordId: 'con_live_1', currentRevision: 3 },
+    ]);
     await controller.initializeAndRestore();
 
     // Verify monotonic revision preserved local revision 3
@@ -1383,7 +1387,7 @@ describe('Veylo CRM Master Remediation — Phase 4 Comprehensive Acceptance Suit
   // ==========================================
   it('Scenario 10: Multi-workspace isolation and Staff scoped pull cannot expose other Staff or Admin private records', async () => {
     await seedStage2Hierarchy(WS);
-    await seedStage2Hierarchy(WS_OTHER);
+    await seedStage2Hierarchy(WS_OTHER, 'uid_admin_other_p4', 'uid_staff_other_p4');
     const engine = makeEngine();
 
     // Seed Staff 1 record in WS
@@ -1411,7 +1415,8 @@ describe('Veylo CRM Master Remediation — Phase 4 Comprehensive Acceptance Suit
       actorUid: ADMIN_UID,
     });
     // Sync WS
-    await engine.syncWorkspaceNow({ workspaceId: WS, force: true });
+    const syncRes = await engine.syncWorkspaceNow({ workspaceId: WS, force: true });
+    expect(syncRes.synced).toBe(true);
 
     // Wipe PG records to test Staff scoped pull recovery
     await executor.query(`DELETE FROM sync_records WHERE workspace_id = $1`, [WS]);
@@ -1514,9 +1519,9 @@ describe('Veylo CRM Master Remediation — Phase 4 Comprehensive Acceptance Suit
       `SELECT indexname FROM pg_indexes WHERE indexname IN (
         'idx_sync_records_ws_mod_active_seq',
         'idx_sync_records_ws_mod_owner_active_seq',
-        'idx_sync_ops_ws_status_attempts_retry',
-        'idx_sync_conflicts_ws_mod_rec_open',
-        'idx_sync_conflicts_ws_local_op_open'
+        'idx_sync_records_contacts_email_norm',
+        'idx_sync_records_companies_name_norm',
+        'idx_sync_ops_ws_unsynced_seq'
       )`
     );
     expect(idxRes.rows).toHaveLength(5);
@@ -1555,16 +1560,22 @@ describe('Veylo CRM Master Remediation — Phase 4 Comprehensive Acceptance Suit
     expect(page2.hasMore).toBe(false);
 
     // 3. teamHubService hydratedWorkspaces caching check
+    const loadBundleSpy = vi.fn(async () => ({
+      mode: 'byos_disconnected' as const,
+      provider: null,
+      bundle: null,
+      teamSettings: null,
+    }));
     const teamHub = new TeamHubService({
       byosPersistence: {
         getPersistenceMode: async () => ({ mode: 'byos_disconnected', provider: 'none' }),
-        loadTeamHubBundle: async () => ({ mode: 'byos_disconnected', provider: null, bundle: null, teamSettings: null }),
+        loadTeamHubBundle: loadBundleSpy,
         saveTeamHubBundle: async () => ({ saved: true, bytesWritten: 0, mode: 'byos_disconnected', provider: null }),
       },
     });
-    const caller = { uid: ADMIN_UID, email: 'admin@test.io', role: 'company_admin' as const };
-    await teamHub.ensureWorkspaceHydrated(WS, caller);
-    expect(teamHub.isWorkspaceHydrated(WS)).toBe(true);
+    await teamHub.hydrateWorkspace(WS);
+    await teamHub.hydrateWorkspace(WS);
+    expect(loadBundleSpy).toHaveBeenCalledTimes(1);
 
     // 4. UI hydration state helper check
     const detailedState = deriveDetailedSyncState({

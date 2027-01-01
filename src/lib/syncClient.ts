@@ -457,6 +457,10 @@ export class WorkspaceSyncController {
     return this.directMode;
   }
 
+  isPostgresAvailable(): boolean {
+    return this.postgresAvailable;
+  }
+
   getInMemorySnapshot(): WorkspaceBackupSnapshot | null {
     return this.inMemorySnapshot;
   }

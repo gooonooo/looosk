@@ -411,6 +411,7 @@ describe('Stage 2 Critical Remediation Regressions (PGlite + Mock Drive)', () =>
     await executor.query('DELETE FROM workspace_drive_collection_sync');
     await executor.query('DELETE FROM workspace_shared_drive_folders');
     await executor.query('DELETE FROM workspace_member_drive_folders');
+    await executor.query('DELETE FROM workspace_drive_folder_identities');
     await executor.query('DELETE FROM workspace_drive_connections');
     await executor.query('DELETE FROM sync_operations');
     await executor.query('DELETE FROM sync_records');

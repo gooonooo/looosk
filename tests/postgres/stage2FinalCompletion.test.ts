@@ -158,6 +158,7 @@ function createBinaryMockDrive() {
           name: node.name,
           mimeType: node.mimeType,
           parents: node.parents,
+          appProperties: node.appProperties,
           size: String(bodyBuf.byteLength),
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -186,6 +187,7 @@ function createBinaryMockDrive() {
             name: node.name,
             mimeType: node.mimeType,
             parents: node.parents,
+            appProperties: node.appProperties,
             trashed: node.trashed,
             size: String(node.bytes.byteLength),
           }),
@@ -495,21 +497,80 @@ describe('Stage 2 Final Completion & Verification Regressions', () => {
       accessStatus: 'active',
     });
 
-    const folderIds = [
-      'drv_root', 'drv_ws', 'drv_members',
-      'drv_owner_root', 'drv_owner_crm', 'drv_owner_other', 'drv_owner_imports', 'drv_owner_att', 'drv_owner_exp', 'drv_owner_docs',
-      'drv_staff_root', 'drv_staff_crm', 'drv_staff_other', 'drv_staff_imports', 'drv_staff_att', 'drv_staff_exp', 'drv_staff_docs',
-      'drv_staff2_root', 'drv_staff2_crm', 'drv_staff2_other', 'drv_staff2_imports', 'drv_staff2_att', 'drv_staff2_exp', 'drv_staff2_docs'
-    ];
-    for (const fid of folderIds) {
-      mockDrive.nodes.set(fid, {
-        id: fid,
-        name: fid.includes('att') ? 'Attachments' : fid,
+    const seedFolder = (
+      id: string,
+      name: string,
+      parentId: string,
+      appProperties: Record<string, string>
+    ) => {
+      mockDrive.nodes.set(id, {
+        id,
+        name,
         mimeType: 'application/vnd.google-apps.folder',
-        parents: ['drv_members'],
+        parents: [parentId],
         trashed: false,
         bytes: Buffer.from(''),
-        appProperties: {},
+        appProperties,
+      });
+    };
+
+    seedFolder('drv_root', 'Veylo CRM', 'root', {
+      veyloScope: 'veylo_global_root',
+      veyloNodeKey: 'veylo_root',
+    });
+    seedFolder('drv_ws', `Workspace_${wsId}`, 'drv_root', {
+      veyloWorkspaceId: wsId,
+      veyloNodeKey: `workspace:${wsId}`,
+    });
+    seedFolder('drv_members', 'Members', 'drv_ws', {
+      veyloWorkspaceId: wsId,
+      veyloNodeKey: `workspace:${wsId}:members`,
+    });
+
+    for (const m of [
+      { prefix: 'drv_owner', uid: ownerUid, label: `Admin_${ownerUid}` },
+      { prefix: 'drv_staff', uid: staffUid, label: `Staff_${staffUid}` },
+      { prefix: 'drv_staff2', uid: staff2Uid, label: `Staff_${staff2Uid}` },
+    ]) {
+      seedFolder(`${m.prefix}_root`, m.label, 'drv_members', {
+        veyloWorkspaceId: wsId,
+        veyloUserId: m.uid,
+        veyloNodeKey: `member:${m.uid}`,
+      });
+      seedFolder(`${m.prefix}_crm`, 'CRM', `${m.prefix}_root`, {
+        veyloWorkspaceId: wsId,
+        veyloUserId: m.uid,
+        veyloNodeKey: `member:${m.uid}:crm`,
+        veyloSubfolder: 'crm',
+      });
+      seedFolder(`${m.prefix}_other`, 'OtherCollections', `${m.prefix}_crm`, {
+        veyloWorkspaceId: wsId,
+        veyloUserId: m.uid,
+        veyloNodeKey: `member:${m.uid}:crm:OtherCollections`,
+      });
+      seedFolder(`${m.prefix}_imports`, 'Imports', `${m.prefix}_root`, {
+        veyloWorkspaceId: wsId,
+        veyloUserId: m.uid,
+        veyloNodeKey: `member:${m.uid}:imports`,
+        veyloSubfolder: 'imports',
+      });
+      seedFolder(`${m.prefix}_att`, 'Attachments', `${m.prefix}_root`, {
+        veyloWorkspaceId: wsId,
+        veyloUserId: m.uid,
+        veyloNodeKey: `member:${m.uid}:attachments`,
+        veyloSubfolder: 'attachments',
+      });
+      seedFolder(`${m.prefix}_exp`, 'Exports', `${m.prefix}_root`, {
+        veyloWorkspaceId: wsId,
+        veyloUserId: m.uid,
+        veyloNodeKey: `member:${m.uid}:exports`,
+        veyloSubfolder: 'exports',
+      });
+      seedFolder(`${m.prefix}_docs`, 'Documents', `${m.prefix}_root`, {
+        veyloWorkspaceId: wsId,
+        veyloUserId: m.uid,
+        veyloNodeKey: `member:${m.uid}:documents`,
+        veyloSubfolder: 'documents',
       });
     }
 
