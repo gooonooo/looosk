@@ -2374,7 +2374,7 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
         ok: true,
         ...restoredObj,
         degraded: isDegraded,
-        ...(hydrationInfo && hydrationInfo.wasCacheReleased
+        ...(hydrationInfo
           ? {
               hydrationStatus: hydrationInfo.hydrationStatus,
               workspaceHydrationComplete: hydrationInfo.workspaceHydrationComplete,

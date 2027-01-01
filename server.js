@@ -42032,6 +42032,61 @@ function createStage2DriveSyncEngine(options) {
     const matches = (data.files || []).filter((f) => f && f.id && !f.trashed);
     return matches[0] ?? null;
   };
+  const driveListParquetFilesInFolder = async (params) => {
+    const clauses = [
+      `mimeType != '${DRIVE_FOLDER_MIME}'`,
+      "trashed = false",
+      `'${escapeQueryVal(params.parentId)}' in parents`,
+      `appProperties has { key='veyloWorkspaceId' and value='${escapeQueryVal(params.workspaceId)}' }`
+    ];
+    if (!params.isShared) {
+      clauses.push(
+        `appProperties has { key='veyloOwnerUid' and value='${escapeQueryVal(params.ownerUid)}' }`
+      );
+    }
+    const q = encodeURIComponent(clauses.join(" and "));
+    const fields = encodeURIComponent(
+      "nextPageToken,files(id,name,mimeType,trashed,parents,appProperties,size)"
+    );
+    const collected = [];
+    const seenIds = /* @__PURE__ */ new Set();
+    let pageToken;
+    for (let page = 0; page < 20; page += 1) {
+      const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : "";
+      const resp = await fetchImpl(
+        `https://www.googleapis.com/drive/v3/files?q=${q}&pageSize=100&fields=${fields}${tokenParam}`,
+        { headers: { Authorization: `Bearer ${params.accessToken}` } }
+      );
+      if (resp.status === 401) {
+        throw new Stage2DriveAuthError(
+          "Google Drive authorization expired or was revoked. Please reconnect Google Drive."
+        );
+      }
+      if (!resp.ok) {
+        return {
+          files: collected,
+          error: `Google Drive snapshot listing failed (${resp.status}).`
+        };
+      }
+      const data = await resp.json().catch(() => ({}));
+      for (const f of data.files || []) {
+        if (!f || !f.id || f.trashed || seenIds.has(f.id)) continue;
+        if (f.mimeType === DRIVE_FOLDER_MIME) continue;
+        const name = String(f.name || "");
+        if (!name.toLowerCase().endsWith(".parquet")) continue;
+        if (Array.isArray(f.parents) && f.parents.length > 0 && !f.parents.includes(params.parentId)) {
+          continue;
+        }
+        if (f.appProperties?.veyloWorkspaceId !== params.workspaceId) continue;
+        if (!params.isShared && f.appProperties?.veyloOwnerUid !== params.ownerUid) continue;
+        seenIds.add(f.id);
+        collected.push(f);
+      }
+      if (!data.nextPageToken) break;
+      pageToken = data.nextPageToken;
+    }
+    return { files: collected };
+  };
   const driveUploadFile = async (params) => {
     let targetId = params.existingFileId ?? null;
     if (targetId) {
@@ -44171,6 +44226,19 @@ Content-Type: ${params.contentType}\r
             conflictCount: 0,
             tombstonesPreservedCount: 0
           };
+          const diagnostics = {
+            filesDiscovered: [],
+            filesDownloaded: [],
+            filesDecoded: [],
+            filesSkipped: [],
+            insertedCount: 0,
+            updatedCount: 0,
+            skipReasons: {},
+            finalPgRecordCount: 0
+          };
+          const bumpSkip = (reason) => {
+            diagnostics.skipReasons[reason] = (diagnostics.skipReasons[reason] || 0) + 1;
+          };
           const pgMap = await getPgModuleMap(p.collectionName, p.fallbackOwnerUid);
           const seenIds = /* @__PURE__ */ new Set();
           for (const driveRec of p.driveRecords.values()) {
@@ -44208,6 +44276,7 @@ Content-Type: ${params.contentType}\r
                     hash: canonicalDataHash(driveRec.data)
                   });
                 }
+                bumpSkip("tombstone_preserved");
                 report.tombstonesPreservedCount += 1;
                 result.tombstonesPreservedCount += 1;
                 continue;
@@ -44234,6 +44303,7 @@ Content-Type: ${params.contentType}\r
                   driveSyncStatus: restoreDriveSyncStatus
                 });
                 if (restoreRes.restored) {
+                  diagnostics.insertedCount += 1;
                   report.restoredCount += 1;
                   result.restoredCount += 1;
                   pgMap.set(recId, {
@@ -44249,6 +44319,7 @@ Content-Type: ${params.contentType}\r
                     result.stage1ScheduledForStage2Count += 1;
                   }
                 } else {
+                  bumpSkip("already_exists");
                   report.skippedIdenticalCount += 1;
                   result.skippedIdenticalCount += 1;
                 }
@@ -44260,6 +44331,7 @@ Content-Type: ${params.contentType}\r
             const hasOpenConflict = openConflictRecordKeys.has(recKey);
             if (pg2.isDeleted) {
               if (driveRec.isDeleted) {
+                bumpSkip("tombstone_preserved");
                 report.tombstonesPreservedCount += 1;
                 result.tombstonesPreservedCount += 1;
                 report.skippedIdenticalCount += 1;
@@ -44272,6 +44344,7 @@ Content-Type: ${params.contentType}\r
                   driveRevision: driveRec.revision,
                   pgRevision: pg2.revision
                 });
+                bumpSkip("conflict_created");
                 report.conflictCount += 1;
                 result.conflictCount += 1;
                 report.tombstonesPreservedCount += 1;
@@ -44293,6 +44366,7 @@ Content-Type: ${params.contentType}\r
                   result.conflictsCreated.push(confRes.conflict);
                 }
               } else {
+                bumpSkip("tombstone_preserved");
                 report.tombstonesPreservedCount += 1;
                 result.tombstonesPreservedCount += 1;
                 report.preservedPostgresCount += 1;
@@ -44334,6 +44408,7 @@ Content-Type: ${params.contentType}\r
                     driveSyncStatus: restoreDriveSyncStatus
                   });
                   if (ffRes.updated) {
+                    diagnostics.updatedCount += 1;
                     report.restoredCount += 1;
                     result.restoredCount += 1;
                     report.tombstonesPreservedCount += 1;
@@ -44350,6 +44425,7 @@ Content-Type: ${params.contentType}\r
                     continue;
                   }
                 }
+                bumpSkip("conflict_created");
                 report.conflictCount += 1;
                 result.conflictCount += 1;
                 if (applyMode === "apply") {
@@ -44369,6 +44445,7 @@ Content-Type: ${params.contentType}\r
                   result.conflictsCreated.push(confRes.conflict);
                 }
               } else {
+                bumpSkip("pg_newer");
                 report.preservedPostgresCount += 1;
                 result.preservedPostgresCount += 1;
                 result.newerInPostgres.push({
@@ -44382,6 +44459,7 @@ Content-Type: ${params.contentType}\r
               continue;
             }
             if (pg2.revision > driveRec.revision) {
+              bumpSkip("pg_newer");
               result.newerInPostgres.push({
                 module: p.collectionName,
                 recordId: recId,
@@ -44392,6 +44470,7 @@ Content-Type: ${params.contentType}\r
               report.preservedPostgresCount += 1;
               result.preservedPostgresCount += 1;
             } else if (driveRec.revision === pg2.revision && driveHash === pg2.hash) {
+              bumpSkip("identical");
               report.skippedIdenticalCount += 1;
               result.skippedIdenticalCount += 1;
             } else if (driveRec.revision > pg2.revision && !hasLocalUnsynced && !hasOpenConflict) {
@@ -44418,6 +44497,7 @@ Content-Type: ${params.contentType}\r
                   driveSyncStatus: restoreDriveSyncStatus
                 });
                 if (ffRes.updated) {
+                  diagnostics.updatedCount += 1;
                   report.restoredCount += 1;
                   result.restoredCount += 1;
                   pgMap.set(recId, {
@@ -44433,6 +44513,7 @@ Content-Type: ${params.contentType}\r
                     result.stage1ScheduledForStage2Count += 1;
                   }
                 } else {
+                  bumpSkip("conflict_created");
                   report.conflictCount += 1;
                   result.conflictCount += 1;
                   const confRes = await options.syncHub.recordDrivePullConflict({
@@ -44459,6 +44540,7 @@ Content-Type: ${params.contentType}\r
                 driveRevision: driveRec.revision,
                 pgRevision: pg2.revision
               });
+              bumpSkip("conflict_created");
               report.conflictCount += 1;
               result.conflictCount += 1;
               if (applyMode === "apply") {
@@ -44491,6 +44573,8 @@ Content-Type: ${params.contentType}\r
               });
             }
           }
+          diagnostics.finalPgRecordCount = pgMap.size;
+          report.diagnostics = diagnostics;
           return report;
         };
         const targets = [];
@@ -44517,8 +44601,17 @@ Content-Type: ${params.contentType}\r
             isShared: false
           });
         }
-        const registeredFiles = isAdmin ? await options.repository.listDriveFilesForWorkspace(workspaceId, "crm").catch(() => []) : await options.repository.listDriveFilesForMember(workspaceId, params.actorUid, "crm").catch(() => []);
-        const sharedFiles = await options.repository.listDriveFilesForWorkspace(workspaceId, "shared_files").catch(() => []);
+        const registeredFiles = isAdmin ? await options.repository.listDriveFilesForWorkspace(workspaceId, "crm").catch((err) => {
+          console.warn(`[stage2-drive-pull] Failed to list workspace CRM drive files for ${workspaceId}: ${redactSecretsForLog(err instanceof Error ? err.message : String(err))}`);
+          return [];
+        }) : await options.repository.listDriveFilesForMember(workspaceId, params.actorUid, "crm").catch((err) => {
+          console.warn(`[stage2-drive-pull] Failed to list member CRM drive files for ${workspaceId}/${params.actorUid}: ${redactSecretsForLog(err instanceof Error ? err.message : String(err))}`);
+          return [];
+        });
+        const sharedFiles = await options.repository.listDriveFilesForWorkspace(workspaceId, "shared_files").catch((err) => {
+          console.warn(`[stage2-drive-pull] Failed to list shared drive files for ${workspaceId}: ${redactSecretsForLog(err instanceof Error ? err.message : String(err))}`);
+          return [];
+        });
         for (const rf of [...registeredFiles, ...sharedFiles]) {
           if (!rf.sourceCategory.startsWith("crm_manifest_")) continue;
           const collectionName = rf.sourceCategory.slice("crm_manifest_".length);
@@ -44542,52 +44635,74 @@ Content-Type: ${params.contentType}\r
             const q = encodeURIComponent(
               `mimeType = '${DRIVE_FOLDER_MIME}' and trashed = false and '${escapeQueryVal(parentFolderId)}' in parents and appProperties has { key='veyloWorkspaceId' and value='${escapeQueryVal(workspaceId)}' }`
             );
-            const fields = encodeURIComponent("files(id,name,mimeType,trashed,parents,appProperties)");
-            const resp = await fetchImpl(
-              `https://www.googleapis.com/drive/v3/files?q=${q}&pageSize=100&fields=${fields}`,
-              { headers: { Authorization: `Bearer ${accessToken}` } }
+            const fields = encodeURIComponent(
+              "nextPageToken,files(id,name,mimeType,trashed,parents,appProperties)"
             );
-            if (!resp.ok) return;
-            const json = await resp.json().catch(() => ({}));
-            for (const sub of json.files || []) {
-              if (!sub.id || sub.trashed) continue;
-              const nodeKey = sub.appProperties?.veyloNodeKey || "";
-              if (sub.appProperties?.veyloUserId && sub.appProperties.veyloUserId !== memberUid) continue;
-              if (nodeKey === `member:${memberUid}:crm:OtherCollections`) {
-                await discoverCollectionSubfolders(sub.id, memberUid);
-                continue;
+            let pageToken;
+            for (let page = 0; page < 20; page += 1) {
+              const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : "";
+              const resp = await fetchImpl(
+                `https://www.googleapis.com/drive/v3/files?q=${q}&pageSize=100&fields=${fields}${tokenParam}`,
+                { headers: { Authorization: `Bearer ${accessToken}` } }
+              );
+              if (!resp.ok) {
+                console.warn(
+                  `[stage2-drive-pull] Subfolder discovery returned HTTP ${resp.status} for ${workspaceId}/${memberUid} parent=${parentFolderId}.`
+                );
+                return;
               }
-              const prefix = `member:${memberUid}:crm:`;
-              if (!nodeKey.startsWith(prefix)) continue;
-              const collectionName = nodeKey.slice(prefix.length);
-              if (!collectionName || !isAdmin && ADMIN_ONLY_PULL_MODULES.has(collectionName)) continue;
-              const k = `${memberUid}::${collectionName}`;
-              if (seenTargetKeys.has(k)) continue;
-              const manifestNode = await driveFindFileByAppProps({
-                accessToken,
-                parentId: sub.id,
-                appProps: {
-                  veyloWorkspaceId: workspaceId,
-                  veyloOwnerUid: memberUid,
-                  veyloArtifact: `manifest:${collectionName}`
+              const json = await resp.json().catch(() => ({}));
+              for (const sub of json.files || []) {
+                if (!sub.id || sub.trashed) continue;
+                const nodeKey = sub.appProperties?.veyloNodeKey || "";
+                if (sub.appProperties?.veyloUserId && sub.appProperties.veyloUserId !== memberUid) continue;
+                if (nodeKey === `member:${memberUid}:crm:OtherCollections`) {
+                  await discoverCollectionSubfolders(sub.id, memberUid);
+                  continue;
                 }
-              }).catch(() => null);
-              if (manifestNode?.id) {
-                seenTargetKeys.add(k);
-                targets.push({
-                  ownerUid: memberUid,
-                  collectionName,
-                  manifestFileId: manifestNode.id,
-                  collectionFolderId: sub.id,
-                  isShared: false
+                const prefix = `member:${memberUid}:crm:`;
+                if (!nodeKey.startsWith(prefix)) continue;
+                const collectionName = nodeKey.slice(prefix.length);
+                if (!collectionName || !isAdmin && ADMIN_ONLY_PULL_MODULES.has(collectionName)) continue;
+                const k = `${memberUid}::${collectionName}`;
+                if (seenTargetKeys.has(k)) continue;
+                const manifestNode = await driveFindFileByAppProps({
+                  accessToken,
+                  parentId: sub.id,
+                  appProps: {
+                    veyloWorkspaceId: workspaceId,
+                    veyloOwnerUid: memberUid,
+                    veyloArtifact: `manifest:${collectionName}`
+                  }
+                }).catch((err) => {
+                  console.warn(
+                    `[stage2-drive-pull] Manifest lookup failed for ${workspaceId}/${memberUid}/${collectionName}: ${redactSecretsForLog(err instanceof Error ? err.message : String(err))}`
+                  );
+                  return null;
                 });
+                if (manifestNode?.id) {
+                  seenTargetKeys.add(k);
+                  targets.push({
+                    ownerUid: memberUid,
+                    collectionName,
+                    manifestFileId: manifestNode.id,
+                    collectionFolderId: sub.id,
+                    isShared: false
+                  });
+                }
               }
+              if (!json.nextPageToken) break;
+              pageToken = json.nextPageToken;
             }
           };
           for (const member of scopeMembers) {
             if (!isAdmin && member.userId !== params.actorUid) continue;
             if (!member.crmFolderId) continue;
-            await discoverCollectionSubfolders(member.crmFolderId, member.userId).catch(() => void 0);
+            await discoverCollectionSubfolders(member.crmFolderId, member.userId).catch((err) => {
+              console.warn(
+                `[stage2-drive-pull] Member CRM discovery error for ${workspaceId}/${member.userId}: ${redactSecretsForLog(err instanceof Error ? err.message : String(err))}`
+              );
+            });
           }
         }
         for (const target of targets) {
@@ -44628,42 +44743,265 @@ Content-Type: ${params.contentType}\r
                 throw new Error(`schema.json version or collection mismatch for ${target.collectionName}.`);
               }
             }
+            let resolvedSnapshotsFolderId = target.snapshotsFolderId ?? null;
+            if (!resolvedSnapshotsFolderId && target.collectionFolderId && !target.isShared && accessToken) {
+              const snapsFolder = await driveFindFolderByAppProps({
+                accessToken,
+                parentId: target.collectionFolderId,
+                appProps: {
+                  veyloWorkspaceId: workspaceId,
+                  veyloOwnerUid: target.ownerUid,
+                  veyloNodeKey: `member:${target.ownerUid}:crm:${target.collectionName}:snapshots`
+                }
+              }).catch(() => null);
+              if (snapsFolder?.id) {
+                resolvedSnapshotsFolderId = snapsFolder.id;
+              }
+            }
+            const filesDiscovered = [];
+            const filesDownloaded = [];
+            const filesDecoded = [];
+            const filesSkipped = [];
+            const rowSkipReasons = {};
+            const bumpRowSkip = (reason) => {
+              rowSkipReasons[reason] = (rowSkipReasons[reason] || 0) + 1;
+            };
+            const mergeDriveRecord = (map, candidate) => {
+              const existing = map.get(candidate.recordId);
+              if (!existing) {
+                map.set(candidate.recordId, candidate);
+                return "added";
+              }
+              if (candidate.revision > existing.revision) {
+                map.set(candidate.recordId, candidate);
+                return "replaced_newer";
+              }
+              if (candidate.revision < existing.revision) {
+                return "kept_existing";
+              }
+              if (candidate.seqNo > existing.seqNo) {
+                map.set(candidate.recordId, candidate);
+                return "replaced_newer";
+              }
+              if (candidate.seqNo < existing.seqNo) {
+                return "kept_existing";
+              }
+              if (candidate.isDeleted && !existing.isDeleted) {
+                map.set(candidate.recordId, candidate);
+                return "replaced_newer";
+              }
+              return "kept_existing";
+            };
+            const decodeSnapshotIntoMap = (paramsSnap) => {
+              let decoded;
+              try {
+                decoded = readParquetTable(paramsSnap.buf);
+              } catch (err) {
+                const msg = redactSecretsForLog(err instanceof Error ? err.message : String(err));
+                if (paramsSnap.source === "latest") throw err;
+                bumpRowSkip("decode_error");
+                return { ok: false, reason: `decode_error:${msg}` };
+              }
+              const kv = decoded.metadata.keyValueMetadata || {};
+              if (kv.veylo_workspace_id && kv.veylo_workspace_id !== workspaceId) {
+                const msg = `Parquet metadata workspace mismatch (${kv.veylo_workspace_id}).`;
+                if (paramsSnap.source === "latest") throw new Error(msg);
+                bumpRowSkip("wrong_workspace");
+                return { ok: false, reason: "wrong_workspace" };
+              }
+              if (paramsSnap.strictMetadata && !kv.veylo_workspace_id) {
+                bumpRowSkip("wrong_workspace");
+                return { ok: false, reason: "missing_workspace_metadata" };
+              }
+              if (!target.isShared && kv.veylo_owner_uid && kv.veylo_owner_uid !== target.ownerUid) {
+                const msg = `Parquet metadata owner mismatch (${kv.veylo_owner_uid}).`;
+                if (paramsSnap.source === "latest") throw new Error(msg);
+                bumpRowSkip("wrong_owner");
+                return { ok: false, reason: "wrong_owner" };
+              }
+              if (kv.veylo_collection && kv.veylo_collection !== target.collectionName) {
+                const msg = `Parquet metadata collection mismatch (${kv.veylo_collection}).`;
+                if (paramsSnap.source === "latest") throw new Error(msg);
+                bumpRowSkip("wrong_collection");
+                return { ok: false, reason: "wrong_collection" };
+              }
+              let addedToMerge = 0;
+              let replacedNewer = 0;
+              let keptExisting = 0;
+              for (const row of decoded.rows) {
+                const recId = String(row.record_id || "").trim();
+                if (!recId) continue;
+                if (row.workspace_id && String(row.workspace_id) !== workspaceId) {
+                  if (paramsSnap.source === "latest") {
+                    throw new Error(
+                      `Parquet row ${recId} belongs to wrong workspace (${String(row.workspace_id)}).`
+                    );
+                  }
+                  bumpRowSkip("wrong_workspace");
+                  continue;
+                }
+                if (row.module && String(row.module) !== target.collectionName) {
+                  if (paramsSnap.source === "latest") {
+                    throw new Error(
+                      `Parquet row ${recId} belongs to wrong collection (${String(row.module)}).`
+                    );
+                  }
+                  bumpRowSkip("wrong_collection");
+                  continue;
+                }
+                const rowOwner = typeof row.owner_uid === "string" && row.owner_uid.trim() ? row.owner_uid.trim() : target.ownerUid;
+                if (paramsSnap.strictMetadata && !target.isShared && rowOwner !== target.ownerUid) {
+                  bumpRowSkip("wrong_owner");
+                  continue;
+                }
+                const parsedData = safeParseJsonObject(row.data_json);
+                const outcome = mergeDriveRecord(paramsSnap.driveRecords, {
+                  recordId: recId,
+                  ownerUid: rowOwner,
+                  revision: Math.max(1, Number(row.revision || 1)),
+                  seqNo: Math.max(0, Number(row.last_seq_no || 0)),
+                  isDeleted: Boolean(row.is_deleted),
+                  deletedAt: typeof row.deleted_at === "string" && row.deleted_at ? row.deleted_at : null,
+                  updatedAt: typeof row.updated_at === "string" && row.updated_at ? row.updated_at : checkedAt,
+                  data: parsedData
+                });
+                if (outcome === "added") addedToMerge += 1;
+                else if (outcome === "replaced_newer") replacedNewer += 1;
+                else keptExisting += 1;
+                coveredStage2RecordKeys.add(`${target.collectionName}::${recId}`);
+              }
+              filesDecoded.push({
+                fileId: paramsSnap.fileId,
+                filename: paramsSnap.filename,
+                source: paramsSnap.source,
+                rowsDecoded: decoded.rows.length,
+                addedToMerge,
+                replacedNewer,
+                keptExisting
+              });
+              return { ok: true };
+            };
+            const driveRecords = /* @__PURE__ */ new Map();
+            const processedSnapshotIds = /* @__PURE__ */ new Set();
+            const latestFileId = manifest.latestSnapshot.driveFileId;
+            const latestFilename = manifest.latestSnapshot.filename || `${target.collectionName}_latest.parquet`;
+            filesDiscovered.push(`${latestFilename} (${latestFileId}, latest)`);
+            processedSnapshotIds.add(latestFileId);
             const snapBuf = await verifyDriveFileAndDownload({
-              fileId: manifest.latestSnapshot.driveFileId,
+              fileId: latestFileId,
               ownerUid: target.ownerUid,
-              expectedParentFolderId: target.snapshotsFolderId,
+              expectedParentFolderId: resolvedSnapshotsFolderId,
               expectedSha256: manifest.latestSnapshot.sha256Checksum,
               isShared: target.isShared,
               label: `${target.collectionName} Parquet snapshot`
             });
-            const decoded = readParquetTable(snapBuf);
-            const driveRecords = /* @__PURE__ */ new Map();
-            for (const row of decoded.rows) {
-              const recId = String(row.record_id || "").trim();
-              if (!recId) continue;
-              if (row.workspace_id && String(row.workspace_id) !== workspaceId) {
-                throw new Error(
-                  `Parquet row ${recId} belongs to wrong workspace (${String(row.workspace_id)}).`
+            filesDownloaded.push(`${latestFilename} (${latestFileId})`);
+            decodeSnapshotIntoMap({
+              fileId: latestFileId,
+              filename: latestFilename,
+              source: "latest",
+              buf: snapBuf,
+              driveRecords,
+              strictMetadata: false
+            });
+            for (const prev of manifest.previousSnapshots || []) {
+              if (!prev?.driveFileId || processedSnapshotIds.has(prev.driveFileId)) continue;
+              processedSnapshotIds.add(prev.driveFileId);
+              const prevName = prev.filename || prev.driveFileId;
+              filesDiscovered.push(`${prevName} (${prev.driveFileId}, previous)`);
+              try {
+                const prevBuf = await verifyDriveFileAndDownload({
+                  fileId: prev.driveFileId,
+                  ownerUid: target.ownerUid,
+                  expectedParentFolderId: resolvedSnapshotsFolderId,
+                  expectedSha256: prev.sha256Checksum || null,
+                  isShared: target.isShared,
+                  label: `${target.collectionName} previous Parquet snapshot ${prevName}`
+                });
+                filesDownloaded.push(`${prevName} (${prev.driveFileId})`);
+                const decRes = decodeSnapshotIntoMap({
+                  fileId: prev.driveFileId,
+                  filename: prevName,
+                  source: "previous",
+                  buf: prevBuf,
+                  driveRecords,
+                  strictMetadata: false
+                });
+                if (!decRes.ok) {
+                  filesSkipped.push({
+                    fileId: prev.driveFileId,
+                    filename: prevName,
+                    reason: decRes.reason || "decode_failed"
+                  });
+                }
+              } catch (prevErr) {
+                if (prevErr instanceof Stage2DriveAuthError) throw prevErr;
+                const safePrevMsg = redactSecretsForLog(
+                  prevErr instanceof Error ? prevErr.message : String(prevErr)
                 );
+                filesSkipped.push({
+                  fileId: prev.driveFileId,
+                  filename: prevName,
+                  reason: safePrevMsg
+                });
               }
-              if (row.module && String(row.module) !== target.collectionName) {
-                throw new Error(
-                  `Parquet row ${recId} belongs to wrong collection (${String(row.module)}).`
-                );
-              }
-              const rowOwner = typeof row.owner_uid === "string" && row.owner_uid.trim() ? row.owner_uid.trim() : target.ownerUid;
-              const parsedData = safeParseJsonObject(row.data_json);
-              driveRecords.set(recId, {
-                recordId: recId,
-                ownerUid: rowOwner,
-                revision: Math.max(1, Number(row.revision || 1)),
-                seqNo: Math.max(0, Number(row.last_seq_no || 0)),
-                isDeleted: Boolean(row.is_deleted),
-                deletedAt: typeof row.deleted_at === "string" && row.deleted_at ? row.deleted_at : null,
-                updatedAt: typeof row.updated_at === "string" && row.updated_at ? row.updated_at : checkedAt,
-                data: parsedData
+            }
+            if (resolvedSnapshotsFolderId && accessToken) {
+              const listed = await driveListParquetFilesInFolder({
+                accessToken,
+                parentId: resolvedSnapshotsFolderId,
+                workspaceId,
+                ownerUid: target.ownerUid,
+                isShared: target.isShared
               });
-              coveredStage2RecordKeys.add(`${target.collectionName}::${recId}`);
+              if (listed.error) {
+                filesSkipped.push({
+                  fileId: resolvedSnapshotsFolderId,
+                  filename: "snapshots/",
+                  reason: listed.error
+                });
+              }
+              for (const extraFile of listed.files) {
+                if (!extraFile.id || processedSnapshotIds.has(extraFile.id)) continue;
+                processedSnapshotIds.add(extraFile.id);
+                const extraName = extraFile.name || extraFile.id;
+                filesDiscovered.push(`${extraName} (${extraFile.id}, folder_scan)`);
+                try {
+                  const extraBuf = await verifyDriveFileAndDownload({
+                    fileId: extraFile.id,
+                    ownerUid: target.ownerUid,
+                    expectedParentFolderId: resolvedSnapshotsFolderId,
+                    isShared: target.isShared,
+                    label: `${target.collectionName} extra Parquet snapshot ${extraName}`
+                  });
+                  filesDownloaded.push(`${extraName} (${extraFile.id})`);
+                  const decRes = decodeSnapshotIntoMap({
+                    fileId: extraFile.id,
+                    filename: extraName,
+                    source: "folder_scan",
+                    buf: extraBuf,
+                    driveRecords,
+                    strictMetadata: true
+                  });
+                  if (!decRes.ok) {
+                    filesSkipped.push({
+                      fileId: extraFile.id,
+                      filename: extraName,
+                      reason: decRes.reason || "decode_failed"
+                    });
+                  }
+                } catch (extraErr) {
+                  if (extraErr instanceof Stage2DriveAuthError) throw extraErr;
+                  const safeExtraMsg = redactSecretsForLog(
+                    extraErr instanceof Error ? extraErr.message : String(extraErr)
+                  );
+                  filesSkipped.push({
+                    fileId: extraFile.id,
+                    filename: extraName,
+                    reason: safeExtraMsg
+                  });
+                }
+              }
             }
             if (manifest.journal?.driveFileId) {
               const journalBuf = await verifyDriveFileAndDownload({
@@ -44739,6 +45077,39 @@ Content-Type: ${params.contentType}\r
               sourceKind: target.isShared ? "stage2_shared" : "stage2_parquet_jsonl",
               manifestFileId: target.manifestFileId
             });
+            const mergedSkipReasons = {
+              ...rowSkipReasons,
+              ...report.diagnostics?.skipReasons || {}
+            };
+            report.diagnostics = {
+              filesDiscovered,
+              filesDownloaded,
+              filesDecoded,
+              filesSkipped,
+              insertedCount: report.diagnostics?.insertedCount ?? 0,
+              updatedCount: report.diagnostics?.updatedCount ?? 0,
+              skipReasons: mergedSkipReasons,
+              finalPgRecordCount: report.diagnostics?.finalPgRecordCount ?? 0
+            };
+            console.info(
+              "[stage2-drive-pull]",
+              JSON.stringify({
+                workspaceId,
+                pullId,
+                ownerUid: target.ownerUid,
+                collection: target.collectionName,
+                applyMode,
+                filesDiscoveredCount: filesDiscovered.length,
+                filesDownloadedCount: filesDownloaded.length,
+                filesDecoded,
+                filesSkipped,
+                mergedDriveRecords: driveRecords.size,
+                insertedCount: report.diagnostics.insertedCount,
+                updatedCount: report.diagnostics.updatedCount,
+                skipReasons: mergedSkipReasons,
+                finalPgRecordCount: report.diagnostics.finalPgRecordCount
+              })
+            );
             result.collections.push(report);
           } catch (err) {
             failedStage2Modules.add(target.collectionName);
@@ -44924,6 +45295,23 @@ Content-Type: ${params.contentType}\r
           }
         }
         result.upToDate = result.restoredCount === 0 && result.conflictCount === 0 && result.errors.length === 0 && result.missingFiles.length === 0 && result.checksumFailures.length === 0 && result.folderIdentityErrors.length === 0 && !(result.verifiedArchiveExists && !result.stage1FallbackUsed && params.includeLegacyStage1 !== false);
+        console.info(
+          "[stage2-drive-pull-summary]",
+          JSON.stringify({
+            workspaceId,
+            pullId,
+            applyMode,
+            scope: result.scope,
+            collectionsChecked: result.collectionsChecked,
+            restoredCount: result.restoredCount,
+            skippedIdenticalCount: result.skippedIdenticalCount,
+            preservedPostgresCount: result.preservedPostgresCount,
+            conflictCount: result.conflictCount,
+            tombstonesPreservedCount: result.tombstonesPreservedCount,
+            errorCount: result.errors.length,
+            upToDate: result.upToDate
+          })
+        );
         if (applyMode === "apply" && isAdmin && result.restoredCount > 0 && result.errors.length === 0) {
           const opsCheck = await options.executor.query(
             `SELECT COUNT(*) AS unsynced_cnt
@@ -45643,7 +46031,8 @@ Content-Type: ${params.contentType}\r
       const archivalStatus = stateRow.archival_status || "idle";
       const hydrationStatus = stateRow.hydration_status || "idle";
       const targetWatermark = Number(stateRow.drive_last_synced_seq || 0);
-      const needsHydration = archivalStatus === "cache_released" || hydrationStatus === "pending" || hydrationStatus === "partial" || hydrationStatus === "failed";
+      const wasActuallyCacheReleased = archivalStatus === "cache_released" || hydrationStatus === "pending" || hydrationStatus === "partial" || hydrationStatus === "failed";
+      const needsHydration = Boolean(params.forceRefresh) || wasActuallyCacheReleased;
       if (!needsHydration) {
         return {
           wasCacheReleased: false,
@@ -45775,15 +46164,31 @@ Content-Type: ${params.contentType}\r
         const errMessage = pull.errorMessage ?? pull.errors[0]?.error ?? pull.missingFiles[0] ?? pull.folderIdentityErrors[0] ?? "Failed to restore workspace data from Google Drive.";
         await options.executor.query(
           `UPDATE sync_workspace_state
-           SET archival_status = 'cache_released',
+           SET archival_status = $4,
                hydration_status = 'failed',
                hydration_last_error = $2,
                updated_at = $3::timestamptz
            WHERE workspace_id = $1`,
-          [params.workspaceId, errMessage.slice(0, 500), nowIso2]
+          [
+            params.workspaceId,
+            errMessage.slice(0, 500),
+            nowIso2,
+            wasActuallyCacheReleased ? "cache_released" : archivalStatus
+          ]
+        );
+        console.info(
+          "[stage2-drive-hydration]",
+          JSON.stringify({
+            workspaceId: params.workspaceId,
+            scope: isAdmin ? "workspace" : "member_and_shared",
+            hydrationStatus: "failed",
+            workspaceHydrationComplete: false,
+            restoredCount: pull.restoredCount,
+            errorCode: errCode
+          })
         );
         return {
-          wasCacheReleased: true,
+          wasCacheReleased: wasActuallyCacheReleased,
           hydrated: false,
           scope: isAdmin ? "workspace" : "member_and_shared",
           workspaceHydrationComplete: false,
@@ -45843,8 +46248,20 @@ Content-Type: ${params.contentType}\r
            WHERE workspace_id = $1`,
           [params.workspaceId, targetWatermark, nowIso2, allOpsVerified]
         );
+        console.info(
+          "[stage2-drive-hydration]",
+          JSON.stringify({
+            workspaceId: params.workspaceId,
+            scope: "workspace",
+            hydrationStatus: "complete",
+            workspaceHydrationComplete: true,
+            restoredCount: pull.restoredCount,
+            pendingTasksCount: 0,
+            failedTasksCount: 0
+          })
+        );
         return {
-          wasCacheReleased: true,
+          wasCacheReleased: wasActuallyCacheReleased,
           hydrated: true,
           scope: "workspace",
           workspaceHydrationComplete: true,
@@ -45856,16 +46273,32 @@ Content-Type: ${params.contentType}\r
       }
       await options.executor.query(
         `UPDATE sync_workspace_state
-         SET archival_status = 'cache_released',
+         SET archival_status = $3,
              hydration_status = 'partial',
              last_hydrated_at = $2::timestamptz,
              hydration_last_error = NULL,
              updated_at = $2::timestamptz
          WHERE workspace_id = $1`,
-        [params.workspaceId, nowIso2]
+        [
+          params.workspaceId,
+          nowIso2,
+          wasActuallyCacheReleased ? "cache_released" : archivalStatus
+        ]
+      );
+      console.info(
+        "[stage2-drive-hydration]",
+        JSON.stringify({
+          workspaceId: params.workspaceId,
+          scope: isAdmin ? "workspace" : "member_and_shared",
+          hydrationStatus: "partial",
+          workspaceHydrationComplete: false,
+          restoredCount: pull.restoredCount,
+          pendingTasksCount,
+          failedTasksCount
+        })
       );
       return {
-        wasCacheReleased: true,
+        wasCacheReleased: wasActuallyCacheReleased,
         hydrated: true,
         scope: isAdmin ? "workspace" : "member_and_shared",
         workspaceHydrationComplete: false,
@@ -47806,7 +48239,7 @@ function createSyncApiRouter(deps) {
         ok: true,
         ...restoredObj,
         degraded: isDegraded,
-        ...hydrationInfo && hydrationInfo.wasCacheReleased ? {
+        ...hydrationInfo ? {
           hydrationStatus: hydrationInfo.hydrationStatus,
           workspaceHydrationComplete: hydrationInfo.workspaceHydrationComplete
         } : {}
