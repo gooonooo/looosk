@@ -397,7 +397,7 @@ export interface SyncConflictUiRecord {
 
 export interface WorkspaceSyncUiState {
   detailedState: DetailedSyncState;
-  storageEngine: 'postgres-direct' | 'sqlite-opfs' | 'sqlite-memory-idb' | 'indexeddb-fallback';
+  storageEngine: 'postgres-direct';
   pendingOutboxCount: number;
   lastAcceptedSeqNo: number;
   lastVerifiedSeqWatermark: number;

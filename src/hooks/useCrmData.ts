@@ -114,7 +114,7 @@ import {
   clearStorageQuotaWarning,
   clearVaultMemoryCache,
   clearWorkspaceConflicts,
-  clearWorkspaceIndexedDbData,
+  clearWorkspaceEphemeralCache,
   clearWorkspaceSyncOperations,
   deleteConflictCopy,
   enqueueIdempotentSyncOperation,
@@ -125,7 +125,7 @@ import {
   loadMigrationState,
   markWorkspaceSynced,
   onStorageQuotaChange,
-} from '../lib/indexedDbStore';
+} from '../lib/ephemeralBrowserCache';
 import {
   CrmHistoryEvent,
   deterministicHistoryId,
@@ -4371,7 +4371,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     async (options) => {
       const discardLocal = Boolean(options?.forceDiscardLocal);
       if (!isDemoMode && user && hasUnsyncedChanges && discardLocal) {
-        await clearWorkspaceIndexedDbData(workspaceKey).catch(() => undefined);
+        await clearWorkspaceEphemeralCache(workspaceKey).catch(() => undefined);
         setHasByosUnsyncedChanges(false);
         setPendingSyncCount(0);
       }
@@ -11970,7 +11970,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setHasByosUnsyncedChanges(false);
       setPendingSyncCount(0);
       setConflictCopies([]);
-      await clearWorkspaceIndexedDbData(workspaceKey);
+      await clearWorkspaceEphemeralCache(workspaceKey);
       clearInMemoryGoogleToken();
       setSmtpRuntimeConfig(null);
       clearAllLocalFolderHandles();

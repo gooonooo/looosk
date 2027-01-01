@@ -13,7 +13,7 @@ import {
   clearInMemoryGoogleToken,
   setInMemoryGoogleToken,
 } from '../../src/lib/googleWorkspaceAuth';
-import { buildPartitionKey } from '../../src/lib/indexedDbStore';
+import { buildPartitionKey } from '../../src/lib/ephemeralBrowserCache';
 import { createFullServerCloudByosTransport } from '../../src/lib/serverByosBroker';
 import {
   createGoogleDriveStorageProvider,

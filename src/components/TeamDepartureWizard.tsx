@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, ShieldAlert, Sparkles, UserMinus } from 'lucide-react';
 import { CrmActions } from '../hooks/useCrmData';
 import {
@@ -81,6 +81,8 @@ export const TeamDepartureWizard: React.FC<TeamDepartureWizardProps> = ({
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const departureCheckpointRef = useRef<Map<string, DepartureBatchState>>(new Map());
+
   const getCheckpointStorageKey = useCallback(
     (memberUid: string) => `veylo_departure_cp:${workspaceId}:${memberUid}`,
     [workspaceId]
@@ -88,37 +90,23 @@ export const TeamDepartureWizard: React.FC<TeamDepartureWizardProps> = ({
 
   const saveSupplementaryCheckpoint = useCallback(
     (memberUid: string, state: DepartureBatchState | null) => {
-      try {
-        if (!memberUid || !state) return;
-        window.localStorage.setItem(getCheckpointStorageKey(memberUid), JSON.stringify(state));
-      } catch {
-        // Local checkpoint is supplementary only — cross-device recovery reconstructs from BYOS
-      }
+      if (!memberUid || !state) return;
+      departureCheckpointRef.current.set(getCheckpointStorageKey(memberUid), state);
     },
     [getCheckpointStorageKey]
   );
 
   const clearSupplementaryCheckpoint = useCallback(
     (memberUid: string) => {
-      try {
-        if (!memberUid) return;
-        window.localStorage.removeItem(getCheckpointStorageKey(memberUid));
-      } catch {
-        // Ignore storage errors
-      }
+      if (!memberUid) return;
+      departureCheckpointRef.current.delete(getCheckpointStorageKey(memberUid));
     },
     [getCheckpointStorageKey]
   );
 
   const readSupplementaryCheckpoint = useCallback(
     (memberUid: string): DepartureBatchState | null => {
-      try {
-        const raw = window.localStorage.getItem(getCheckpointStorageKey(memberUid));
-        if (!raw) return null;
-        return JSON.parse(raw) as DepartureBatchState;
-      } catch {
-        return null;
-      }
+      return departureCheckpointRef.current.get(getCheckpointStorageKey(memberUid)) ?? null;
     },
     [getCheckpointStorageKey]
   );

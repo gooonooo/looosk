@@ -28,7 +28,7 @@ import {
   getVaultFileBlob,
   saveAttachmentOrphanRecovery,
   savePreviewBlobCache,
-} from './indexedDbStore';
+} from './ephemeralBrowserCache';
 import {
   ByosFileEntry,
   createStorageProvider,

@@ -31,7 +31,7 @@ import {
   listAttachmentOrphanRecoveries,
   saveLocalDirectoryHandle,
   savePreviewBlobCache,
-} from '../../src/lib/indexedDbStore';
+} from '../../src/lib/ephemeralBrowserCache';
 import {
   clearAllLocalFolderHandles,
   hydrateLocalFolderHandleConnection,

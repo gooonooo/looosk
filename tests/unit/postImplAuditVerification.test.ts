@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  clearWorkspaceIndexedDbData,
+  clearWorkspaceEphemeralCache,
   enqueueSyncOperation,
   getPendingSyncOperations,
   getStorageQuotaStatus,
@@ -11,7 +11,7 @@ import {
   onStorageQuotaChange,
   queueLocalWorkspaceEdit,
   clearStorageQuotaWarning,
-} from '../../src/lib/indexedDbStore';
+} from '../../src/lib/ephemeralBrowserCache';
 import {
   StorageAuthExpiredError,
   createAutoSyncController,
@@ -59,7 +59,7 @@ function makeSnapshot(
 describe('Post-Implementation Verification Audit — Conflict Resolution, Sync Edge Cases, & Read Telemetry', () => {
   it('Conflict Resolution: equal timestamps and clock skew favor local dirty edits and snapshot-level granularity loses field-level merges', async () => {
     const wsKey = 'ws_conflict_edge_audit';
-    await clearWorkspaceIndexedDbData(wsKey);
+    await clearWorkspaceEphemeralCache(wsKey);
 
     // Device A (clock +1h ahead) edits Contact A, queued at 11:00Z
     const queuedA = await queueLocalWorkspaceEdit({
@@ -94,12 +94,12 @@ describe('Post-Implementation Verification Audit — Conflict Resolution, Sync E
     expect(equalTsRes.action).toBe('conflict-local-kept');
     expect((await listConflictCopies(wsKey)).length).toBe(2);
 
-    await clearWorkspaceIndexedDbData(wsKey);
+    await clearWorkspaceEphemeralCache(wsKey);
   });
 
   it('Sync Interruptions: AutoSyncController auto-flush on reconnect pushes directly via saveWorkspace without calling loadWorkspace/conflict check', async () => {
     const wsKey = 'ws_reconnect_overwrite_audit';
-    await clearWorkspaceIndexedDbData(wsKey);
+    await clearWorkspaceEphemeralCache(wsKey);
 
     const winTarget = new EventTarget();
     const docTarget = new EventTarget() as EventTarget & { visibilityState: DocumentVisibilityState };
@@ -156,13 +156,13 @@ describe('Post-Implementation Verification Audit — Conflict Resolution, Sync E
       controller.destroy();
     } finally {
       vi.unstubAllGlobals();
-      await clearWorkspaceIndexedDbData(wsKey);
+      await clearWorkspaceEphemeralCache(wsKey);
     }
   });
 
   it('Auth Expiry & Local Folder Disconnect Mid-Sync: preserves dirty IndexedDB queue safely without data loss', async () => {
     const wsKey = 'ws_auth_expiry_mid_sync';
-    await clearWorkspaceIndexedDbData(wsKey);
+    await clearWorkspaceEphemeralCache(wsKey);
 
     setInMemoryGoogleToken('short-lived-token', 60, 'owner@acme.test');
     setClientAuthContext({ workspaceId: wsKey, getToken: async () => 'fb-token' });
@@ -204,7 +204,7 @@ describe('Post-Implementation Verification Audit — Conflict Resolution, Sync E
       controller.destroy();
       clearInMemoryGoogleToken();
       setClientAuthContext({ workspaceId: null, getToken: null });
-      await clearWorkspaceIndexedDbData(wsKey);
+      await clearWorkspaceEphemeralCache(wsKey);
     }
   });
 
@@ -314,7 +314,7 @@ describe('Post-Implementation Verification Audit — Conflict Resolution, Sync E
 
   it('Sync Queue Enqueue Check: stores recordId & payload cleanly in IndexedDB wrapper', async () => {
     const wsKey = 'ws_sync_queue_shape';
-    await clearWorkspaceIndexedDbData(wsKey);
+    await clearWorkspaceEphemeralCache(wsKey);
     const queued = await enqueueSyncOperation({
       workspaceKey: wsKey,
       entityType: 'contact',
@@ -326,6 +326,6 @@ describe('Post-Implementation Verification Audit — Conflict Resolution, Sync E
     const ops = await getPendingSyncOperations(wsKey);
     expect(ops).toHaveLength(1);
     expect(ops[0].payload).toEqual({ email: 'offline@example.com' });
-    await clearWorkspaceIndexedDbData(wsKey);
+    await clearWorkspaceEphemeralCache(wsKey);
   });
 });

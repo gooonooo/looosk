@@ -5,7 +5,7 @@ import {
   buildPartitionKey,
   CacheCorruptionError,
   clearStorageQuotaWarning,
-  clearWorkspaceIndexedDbData,
+  clearWorkspaceEphemeralCache,
   commitWorkspaceMutationAtomic,
   getPendingSyncOperations,
   getStorageQuotaStatus,
@@ -17,12 +17,12 @@ import {
   LocalStorageUnavailableError,
   onStorageQuotaChange,
   QUOTA_EXCEEDED_MESSAGE,
-  resetIndexedDbTestState,
+  resetEphemeralCacheTestState,
   saveCachedWorkspace,
-  setIndexedDbTestOptions,
+  setEphemeralCacheTestOptions,
   STORAGE_UNAVAILABLE_MESSAGE,
   validateCachedWorkspaceRecord,
-} from '../../src/lib/indexedDbStore';
+} from '../../src/lib/ephemeralBrowserCache';
 import {
   createUnconfiguredStorageProvider,
   runResumableByosMigration,
@@ -129,7 +129,7 @@ function makeSnapshotWithRecords(overrides?: Partial<WorkspaceBackupSnapshot>): 
 }
 
 afterEach(() => {
-  resetIndexedDbTestState();
+  resetEphemeralCacheTestState();
   clearStorageQuotaWarning();
 });
 
@@ -144,9 +144,9 @@ describe('Reliability Corrections, Final Safeguards & Acceptance Regressions', (
     expect(keyOtherWs).toBe('uid_alice::ws_second');
     expect(keyUserA).not.toBe(keyUserB);
 
-    await clearWorkspaceIndexedDbData(keyUserA);
-    await clearWorkspaceIndexedDbData(keyUserB);
-    await clearWorkspaceIndexedDbData(keyOtherWs);
+    await clearWorkspaceEphemeralCache(keyUserA);
+    await clearWorkspaceEphemeralCache(keyUserB);
+    await clearWorkspaceEphemeralCache(keyOtherWs);
 
     const snapA = makeSnapshotWithRecords();
     const snapB = makeSnapshotWithRecords({
@@ -226,13 +226,13 @@ describe('Reliability Corrections, Final Safeguards & Acceptance Regressions', (
     expect(historyA[0].timestampIso).toBe('2026-10-01T09:15:00.000Z');
     expect(historyB).toHaveLength(0);
 
-    await clearWorkspaceIndexedDbData(keyUserA);
-    await clearWorkspaceIndexedDbData(keyUserB);
+    await clearWorkspaceEphemeralCache(keyUserA);
+    await clearWorkspaceEphemeralCache(keyUserB);
   });
 
   it('AC3 & Safeguard 1/2: rejects quota/unavailable mutations atomically without wiping prior records or pending queue', async () => {
     const wsKey = buildPartitionKey('ws_quota_atomic', 'uid_alice');
-    await clearWorkspaceIndexedDbData(wsKey);
+    await clearWorkspaceEphemeralCache(wsKey);
 
     const initial = makeSnapshotWithRecords();
     await commitWorkspaceMutationAtomic({
@@ -251,7 +251,7 @@ describe('Reliability Corrections, Final Safeguards & Acceptance Regressions', (
     const unsub = onStorageQuotaChange((s) => quotaEvents.push(s));
 
     // Simulate browser quota exceeded on subsequent mutation
-    setIndexedDbTestOptions({ simulateQuotaExceeded: true });
+    setEphemeralCacheTestOptions({ simulateQuotaExceeded: true });
     let inMemoryContactName = 'Maya';
     const nextSnap = makeSnapshotWithRecords({
       contacts: [
@@ -295,7 +295,7 @@ describe('Reliability Corrections, Final Safeguards & Acceptance Regressions', (
     expect(opsAfterQuota).toHaveLength(1);
 
     // Simulate restricted/private storage unavailable
-    setIndexedDbTestOptions({ simulateQuotaExceeded: false, simulateUnavailable: true });
+    setEphemeralCacheTestOptions({ simulateQuotaExceeded: false, simulateUnavailable: true });
     await expect(
       commitWorkspaceMutationAtomic({
         workspaceKey: wsKey,
@@ -305,16 +305,16 @@ describe('Reliability Corrections, Final Safeguards & Acceptance Regressions', (
     ).rejects.toBeInstanceOf(LocalStorageUnavailableError);
     expect(STORAGE_UNAVAILABLE_MESSAGE).not.toMatch(/indexeddb|sha-256|checksum/i);
 
-    setIndexedDbTestOptions({});
+    setEphemeralCacheTestOptions({});
     expect((await loadCachedWorkspace(wsKey))?.snapshot.contacts[0].firstName).toBe('Maya');
 
     unsub();
-    await clearWorkspaceIndexedDbData(wsKey);
+    await clearWorkspaceEphemeralCache(wsKey);
   });
 
   it('AC7: detects corrupted local cache records without silently wiping existing cache or pending queue', async () => {
     const wsKey = buildPartitionKey('ws_corrupt', 'uid_alice');
-    await clearWorkspaceIndexedDbData(wsKey);
+    await clearWorkspaceEphemeralCache(wsKey);
 
     await commitWorkspaceMutationAtomic({
       workspaceKey: wsKey,
@@ -354,12 +354,12 @@ describe('Reliability Corrections, Final Safeguards & Acceptance Regressions', (
 
     // Pending sync queue was never cleared
     expect(await getPendingSyncOperations(wsKey)).toHaveLength(1);
-    await clearWorkspaceIndexedDbData(wsKey);
+    await clearWorkspaceEphemeralCache(wsKey);
   });
 
   it('AC2, AC5 & Safeguard 3/4/5: single-flight resumable migration, idempotent retries, remote conflict copy, and verified readback before clearing queue', async () => {
     const wsKey = buildPartitionKey('ws_mig_resumable', 'uid_alice');
-    await clearWorkspaceIndexedDbData(wsKey);
+    await clearWorkspaceEphemeralCache(wsKey);
 
     const snapshot = makeSnapshotWithRecords({
       contacts: Array.from({ length: 4 }, (_, idx) => ({
@@ -437,7 +437,7 @@ describe('Reliability Corrections, Final Safeguards & Acceptance Regressions', (
 
     // 3. Conflict resolution when remote already has newer edits -> preserves local conflict copy safely
     const wsConflictKey = buildPartitionKey('ws_mig_conflict', 'uid_alice');
-    await clearWorkspaceIndexedDbData(wsConflictKey);
+    await clearWorkspaceEphemeralCache(wsConflictKey);
     await commitWorkspaceMutationAtomic({
       workspaceKey: wsConflictKey,
       snapshot: makeSnapshotWithRecords({ exportedAt: '2026-12-01T08:00:00.000Z' }),
@@ -473,8 +473,8 @@ describe('Reliability Corrections, Final Safeguards & Acceptance Regressions', (
     expect(conflictOutcome.conflictRecord).toBeDefined();
     expect(await listConflictCopies(wsConflictKey)).toHaveLength(1);
 
-    await clearWorkspaceIndexedDbData(wsKey);
-    await clearWorkspaceIndexedDbData(wsConflictKey);
+    await clearWorkspaceEphemeralCache(wsKey);
+    await clearWorkspaceEphemeralCache(wsConflictKey);
   });
 
   it('AC4, AC6 & AC10: enforces plain-language notifications, exit modal copy, Local Folder honesty, and browser-local CSV import', () => {

@@ -24388,7 +24388,7 @@ var GOOGLE_WORKSPACE_SCOPES = [
   ...GOOGLE_GMAIL_SCOPES
 ];
 
-// src/lib/indexedDbStore.ts
+// src/lib/ephemeralBrowserCache.ts
 var MAX_MEMORY_FILE_CACHE_BYTES = 25 * 1024 * 1024;
 var MAX_PREVIEW_CACHE_TOTAL_BYTES = 30 * 1024 * 1024;
 var MAX_SINGLE_PREVIEW_CACHE_BYTES = 10 * 1024 * 1024;

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
   clearVaultMemoryCache,
-  clearWorkspaceIndexedDbData,
+  clearWorkspaceEphemeralCache,
   deleteConflictCopy,
   enqueueSyncOperation,
   getPendingSyncOperations,
@@ -13,7 +13,7 @@ import {
   removeSyncOperation,
   saveVaultFile,
   updateSyncOperation,
-} from '../../src/lib/indexedDbStore';
+} from '../../src/lib/ephemeralBrowserCache';
 import {
   clearInMemoryGoogleToken,
   getValidGoogleToken,
@@ -63,7 +63,7 @@ function makeSnapshot(name: string, workspaceId?: string, exportedAt = '2026-12-
 describe('Offline-First Sync, Conflict Copies, BYOS Isolation & Privacy Readiness', () => {
   it('resolves sync conflicts via latest-wins and saves displaced snapshot as a conflict copy', async () => {
     const wsKey = 'ws_conflict_audit_1';
-    await clearWorkspaceIndexedDbData(wsKey);
+    await clearWorkspaceEphemeralCache(wsKey);
 
     // Case 1: Remote is newer than dirty local -> remote wins, local saved to conflict_copies
     const localQueued = await queueLocalWorkspaceEdit({
@@ -107,15 +107,15 @@ describe('Offline-First Sync, Conflict Copies, BYOS Isolation & Privacy Readines
     await deleteConflictCopy(listed[0].id);
     expect((await listConflictCopies(wsKey)).length).toBe(1);
 
-    await clearWorkspaceIndexedDbData(wsKey);
+    await clearWorkspaceEphemeralCache(wsKey);
     expect((await listConflictCopies(wsKey)).length).toBe(0);
   });
 
   it('persists offline mutations in sync_queue and isolates vault files per workspace', async () => {
     const wsA = 'ws_alpha_1';
     const wsB = 'ws_beta_2';
-    await clearWorkspaceIndexedDbData(wsA);
-    await clearWorkspaceIndexedDbData(wsB);
+    await clearWorkspaceEphemeralCache(wsA);
+    await clearWorkspaceEphemeralCache(wsB);
 
     const op = await enqueueSyncOperation({
       workspaceKey: wsA,
@@ -149,8 +149,8 @@ describe('Offline-First Sync, Conflict Copies, BYOS Isolation & Privacy Readines
     expect(listedB.map((f) => f.name)).not.toContain('alpha.txt');
 
     clearVaultMemoryCache(wsA);
-    await clearWorkspaceIndexedDbData(wsA);
-    await clearWorkspaceIndexedDbData(wsB);
+    await clearWorkspaceEphemeralCache(wsA);
+    await clearWorkspaceEphemeralCache(wsB);
   });
 
   it('scopes BYOS Google Drive and Local Folder paths by workspaceId and wipes tokens cleanly', async () => {

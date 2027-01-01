@@ -32,7 +32,7 @@ import {
   saveLocalDirectoryHandle,
   saveMigrationState,
   shouldOverwriteLocalWithRemote,
-} from './indexedDbStore';
+} from './ephemeralBrowserCache';
 
 export const DRIVE_FOLDER_NAME = 'Veylo CRM';
 export const LEGACY_DRIVE_FOLDER_NAME = 'Veylo_CRM_Data';

@@ -3861,7 +3861,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div className="p-3 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg space-y-1">
                 <p className="font-semibold text-slate-900 dark:text-slate-100">Strict Identity &amp; License Metadata</p>
                 <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                  Authentication runs via Firebase Auth. Firebase Firestore stores strictly lightweight account identity, workspace membership, and billing entitlements—never CRM leads, contacts, deals, quotes, or private backups. Offline edits queue locally in IndexedDB (<code className="font-mono">veylo_crm_byos_v1</code>).
+                  Authentication runs via Firebase Auth. Firebase Firestore stores strictly lightweight account identity, workspace membership, and billing entitlements—never CRM leads, contacts, deals, quotes, or private backups. Operational CRM records persist directly in PostgreSQL and synchronize to your connected Google Drive storage—never inside a browser database.
                 </p>
               </div>
               <div className="p-3 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg space-y-1">
@@ -3963,7 +3963,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     Danger Zone · Delete Workspace &amp; Account Data
                   </h2>
                   <p className="text-xs text-red-700 dark:text-red-300/85 mt-0.5">
-                    Permanently deletes workspace collections, BYOS tokens, local IndexedDB cache, and session credentials. Other workspace members retain their personal UID AI wallets and permanent payment/credit ledgers. Type{' '}
+                    Permanently deletes workspace collections, BYOS tokens, temporary session caches, and session credentials. Other workspace members retain their personal UID AI wallets and permanent payment/credit ledgers. Type{' '}
                     <span className="font-mono font-semibold">DELETE</span> to confirm.
                   </p>
                 </div>

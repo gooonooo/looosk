@@ -11,7 +11,6 @@ import { createGoogleByosTokenStore } from '../../src/lib/googleByosTokens';
 import { safeClosePopup, safeIsPopupClosed } from '../../src/lib/oauthPopup';
 import { classifyPostgresError } from '../../src/lib/postgresPool';
 import type { PostgresSyncHub } from '../../src/lib/postgresSyncHub';
-import type { SqliteWorkspaceStore } from '../../src/lib/sqliteWorkspaceStore';
 import { createSyncApiRouter } from '../../src/lib/syncApiRouter';
 import { WorkspaceSyncController } from '../../src/lib/syncClient';
 
@@ -172,7 +171,7 @@ describe('Production incident regressions', () => {
     expect(opsRes.body.code).toBe('POSTGRES_UNAVAILABLE');
   });
 
-  it('bounds SSE retries on persistent 500 errors, pauses on 401/403, and preserves local outbox ops', async () => {
+  it('bounds SSE retries on persistent 500 errors, pauses on 401/403, and keeps failed direct PG edits pending in memory', async () => {
     vi.useFakeTimers();
     const originalEventSource = globalThis.EventSource;
     globalThis.EventSource = class MockEventSource {
@@ -183,49 +182,12 @@ describe('Production incident regressions', () => {
     } as unknown as typeof EventSource;
 
     try {
-      const pendingOps = [
-        {
-          operationId: 'op_preserve_1',
-          module: 'deals',
-          recordId: 'deal_1',
-          opType: 'update',
-          baseRevision: 0,
-          payload: { title: 'Keep me safe' },
-          changedFields: ['title'],
-          baseSnapshot: null,
-          clientCreatedAt: new Date().toISOString(),
-          attempts: 0,
-          status: 'pending' as const,
-        },
-      ];
-      let ackCalled = false;
-      const markedFailed: string[] = [];
-
-      const sqliteStore = {
-        getEngineKind: () => 'sqlite-opfs' as const,
-        migrateFromIndexedDbIfNeeded: async () => {},
-        getMeta: async () => ({
-          lastAcceptedSeqNo: 0,
-          lastVerifiedWatermark: 0,
-          lastVerifiedManifestSha256: null,
-          lastVerifiedAt: null,
-        }),
-        getPendingOutboxOperations: async () => pendingOps,
-        markOutboxOperationFailed: async ({ operationId }: { operationId: string }) => {
-          markedFailed.push(operationId);
-        },
-        markOutboxOperationAcked: async () => {
-          ackCalled = true;
-        },
-      } as unknown as SqliteWorkspaceStore;
-
       let ticketCalls = 0;
       const uiStates: Array<{ postgresAvailable: boolean; detailedState: string }> = [];
       const controller = new WorkspaceSyncController({
         workspaceId: 'ws_inc_owner',
         workspaceKey: 'ws_inc_owner',
         storageProvider: 'google-drive',
-        sqliteStore,
         getAuthHeaders: async () => ({ Authorization: 'Bearer owner-tok' }),
         onRemoteStateApplied: () => {},
         onSyncUiStateChange: (st) => {
@@ -250,16 +212,22 @@ describe('Production incident regressions', () => {
         },
       });
 
-      // initializeAndRestore stops before spamming flush/SSE when restore returns 500
+      // initializeAndRestore stops before spamming SSE when restore returns 500
       await controller.initializeAndRestore();
       expect(uiStates.at(-1)?.postgresAvailable).toBe(false);
       expect(uiStates.at(-1)?.detailedState).toBe('pg-unavailable');
       expect(ticketCalls).toBe(0);
 
-      // Flush preserves pending op in local outbox when backend returns 500
-      await controller.flushOutbox();
-      expect(ackCalled).toBe(false);
-      expect(markedFailed).toEqual(['op_preserve_1']);
+      // Failed direct PG mutation stays pending in memory (never silently dropped or persisted to browser DB)
+      const commitRes = await controller.commitDirectOperation({
+        entityType: 'deal',
+        operation: 'update',
+        recordId: 'deal_1',
+        payload: { title: 'Keep me safe' },
+        changedFields: ['title'],
+      });
+      expect(commitRes.ok).toBe(false);
+      expect(controller.getState().pendingMemoryDraftsCount).toBe(1);
 
       // Persistent 500 SSE ticket failures stop after bounded max retries (1 initial + 6 retries = 7)
       await controller.connectSseStream();
@@ -274,7 +242,6 @@ describe('Production incident regressions', () => {
         workspaceId: 'ws_inc_owner',
         workspaceKey: 'ws_inc_owner',
         storageProvider: 'google-drive',
-        sqliteStore,
         getAuthHeaders: async () => ({ Authorization: 'Bearer expired-tok' }),
         onRemoteStateApplied: () => {},
         onSyncUiStateChange: () => {},
@@ -451,10 +418,6 @@ describe('Production incident regressions', () => {
         workspaceId: 'ws_inc_mutex',
         workspaceKey: 'ws_inc_mutex',
         storageProvider: 'google-drive',
-        sqliteStore: {
-          getEngineKind: () => 'sqlite-opfs' as const,
-          getPendingOutboxOperations: async () => [],
-        } as unknown as SqliteWorkspaceStore,
         getAuthHeaders: async () => ({ Authorization: 'Bearer owner-tok' }),
         onRemoteStateApplied: () => {},
         onSyncUiStateChange: () => {},
@@ -491,17 +454,6 @@ describe('Production incident regressions', () => {
       workspaceId: 'ws_not_found',
       workspaceKey: 'ws_not_found',
       storageProvider: 'google-drive',
-      sqliteStore: {
-        getEngineKind: () => 'sqlite-opfs' as const,
-        migrateFromIndexedDbIfNeeded: async () => {},
-        getMeta: async () => ({
-          lastAcceptedSeqNo: 0,
-          lastVerifiedWatermark: 0,
-          lastVerifiedManifestSha256: null,
-          lastVerifiedAt: null,
-        }),
-        getPendingOutboxOperations: async () => [],
-      } as unknown as SqliteWorkspaceStore,
       getAuthHeaders: async () => ({ Authorization: 'Bearer owner-tok' }),
       onRemoteStateApplied: () => {},
       onSyncUiStateChange: () => {},
@@ -527,17 +479,6 @@ describe('Production incident regressions', () => {
       workspaceId: 'ws_transient',
       workspaceKey: 'ws_transient',
       storageProvider: 'google-drive',
-      sqliteStore: {
-        getEngineKind: () => 'sqlite-opfs' as const,
-        migrateFromIndexedDbIfNeeded: async () => {},
-        getMeta: async () => ({
-          lastAcceptedSeqNo: 0,
-          lastVerifiedWatermark: 0,
-          lastVerifiedManifestSha256: null,
-          lastVerifiedAt: null,
-        }),
-        getPendingOutboxOperations: async () => [],
-      } as unknown as SqliteWorkspaceStore,
       getAuthHeaders: async () => ({ Authorization: 'Bearer owner-tok' }),
       onRemoteStateApplied: () => {},
       onSyncUiStateChange: () => {},
@@ -563,53 +504,49 @@ describe('Production incident regressions', () => {
     transientController.destroy();
   });
 
-  it('preserves outbox ops during 500 and synchronizes them successfully after backend recovery', async () => {
+  it('keeps failed direct PG mutations pending in memory during 500 and synchronizes them after backend recovery', async () => {
     let serverFailing = true;
     const opsSent: string[] = [];
-    const opsAcked: string[] = [];
-    const pending = [
-      {
-        operationId: 'op_recover_1',
-        module: 'deals',
-        recordId: 'deal_10',
-        opType: 'create' as const,
-        baseRevision: 0,
-        payload: { title: 'Durable deal' },
-        changedFields: ['title'],
-        clientCreatedAt: new Date().toISOString(),
-        attempts: 0,
-        status: 'pending' as const,
-      },
-    ];
-
-    const mockSqlite = {
-      getEngineKind: () => 'sqlite-opfs' as const,
-      getPendingOutboxOperations: async () =>
-        pending.filter((p) => !opsAcked.includes(p.operationId)),
-      markOutboxOperationFailed: async () => {},
-      markOutboxOperationAcked: async ({ operationId }: { operationId: string }) => {
-        opsAcked.push(operationId);
-      },
-    } as unknown as SqliteWorkspaceStore;
 
     const controller = new WorkspaceSyncController({
       workspaceId: 'ws_recover',
       workspaceKey: 'ws_recover',
       storageProvider: 'google-drive',
-      sqliteStore: mockSqlite,
       getAuthHeaders: async () => ({ Authorization: 'Bearer owner-tok' }),
       onRemoteStateApplied: () => {},
       onSyncUiStateChange: () => {},
       fetchImpl: async (input) => {
         const url = String(input);
+        if (url.includes('/sync/status')) {
+          return new Response(
+            JSON.stringify({
+              ok: !serverFailing,
+              postgresAvailable: !serverFailing,
+              workspaceId: 'ws_recover',
+              pendingTemporaryOpsCount: 0,
+              msUntilArchival: null,
+              state: {
+                lastAcceptedSeqNo: 0,
+                lastVerifiedSeqWatermark: 0,
+                lastVerifiedAt: null,
+                archivalStatus: 'idle',
+              },
+              openConflicts: [],
+            }),
+            { status: serverFailing ? 503 : 200 }
+          );
+        }
         if (url.includes('/sync/operations')) {
           if (serverFailing) {
             return new Response(JSON.stringify({ error: 'DB down' }), { status: 500 });
           }
-          opsSent.push('op_recover_1');
+          opsSent.push('deal_10');
           return new Response(
             JSON.stringify({
-              operation: { seqNo: 1, resultingRevision: 1, payload: {} },
+              ok: true,
+              status: 'accepted',
+              operation: { seqNo: 1, resultingRevision: 1, payload: { title: 'Durable deal' } },
+              record: { currentRevision: 1, data: { id: 'deal_10', title: 'Durable deal' } },
             }),
             { status: 200 }
           );
@@ -618,16 +555,25 @@ describe('Production incident regressions', () => {
       },
     });
 
-    // First attempt fails: 500
-    await controller.flushOutbox();
-    expect(opsAcked.length).toBe(0);
-    expect(pending.length).toBe(1); // Not deleted from local outbox
+    // First attempt fails: 500 — stays pending in memory only
+    const first = await controller.commitDirectOperation({
+      entityType: 'deal',
+      operation: 'create',
+      recordId: 'deal_10',
+      payload: { title: 'Durable deal' },
+      changedFields: ['title'],
+    });
+    expect(first.ok).toBe(false);
+    expect(controller.getState().pendingMemoryDraftsCount).toBe(1);
 
-    // Server recovers: flush succeeds
+    // Server recovers: explicit retry submits pending in-memory draft to PostgreSQL
     serverFailing = false;
     await controller.flushOutbox();
-    expect(opsSent).toContain('op_recover_1');
-    expect(opsAcked).toContain('op_recover_1');
+    const retryRes = await controller.retryPendingDrafts();
+    expect(retryRes.confirmedCount).toBe(1);
+    expect(retryRes.failedCount).toBe(0);
+    expect(opsSent).toContain('deal_10');
+    expect(controller.getState().pendingMemoryDraftsCount).toBe(0);
 
     controller.destroy();
   });

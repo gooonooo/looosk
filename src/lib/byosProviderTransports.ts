@@ -22,7 +22,7 @@ import {
 import {
   loadLocalDirectoryHandle,
   saveLocalDirectoryHandle,
-} from './indexedDbStore';
+} from './ephemeralBrowserCache';
 import {
   createStorageProvider,
   DRIVE_FOLDER_NAME,

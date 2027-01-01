@@ -3,7 +3,7 @@ import {
   buildPartitionKey,
   listCrmHistoryFromStore,
   saveCrmHistoryEventToStore,
-} from './indexedDbStore';
+} from './ephemeralBrowserCache';
 import { sanitizeCsvCell } from './sanitization';
 
 export type CrmHistoryEntityKind = 'contact' | 'company' | 'deal' | 'activity' | 'quote' | 'team';

@@ -6,7 +6,6 @@ import type {
   WorkspaceBackupSnapshot,
   WorkspaceSyncUiState,
 } from '../types/crm';
-import type { LocalSqliteOutboxOp, SqliteWorkspaceStore } from './sqliteWorkspaceStore.ts';
 import {
   createOnlineSaveCoordinator,
   generateIdempotencyKey,
@@ -296,7 +295,6 @@ export interface WorkspaceSyncControllerOptions {
   workspaceId: string;
   workspaceKey: string;
   storageProvider: string;
-  sqliteStore?: SqliteWorkspaceStore;
   directPostgresMode?: boolean;
   getAuthHeaders: () => Promise<Record<string, string>>;
   onRemoteStateApplied: (snapshot: WorkspaceBackupSnapshot) => void;
@@ -381,15 +379,13 @@ export class WorkspaceSyncController {
     this.storageProvider = opts.storageProvider;
     this.fetchImpl = opts.fetchImpl ?? fetch.bind(globalThis);
     this.manualSyncTimeoutMs = Math.max(10, opts.manualSyncTimeoutMs ?? 45_000);
-    this.directMode = opts.directPostgresMode ?? !opts.sqliteStore;
+    this.directMode = true;
     this.coordinator = createOnlineSaveCoordinator<Record<string, unknown>>({
       submitToPostgres: (draft) => this.submitDirectDraftToPostgres(draft),
       checkConnectivity: () => this.probePostgresConnectivity(),
       isBrowserOnline: opts.isBrowserOnline,
       onChange: (snap) => {
-        if (this.directMode) {
-          this.handleCoordinatorStateChange(snap);
-        }
+        this.handleCoordinatorStateChange(snap);
       },
     });
   }
@@ -444,17 +440,11 @@ export class WorkspaceSyncController {
   }
 
   private async getCurrentPendingOutboxCount(): Promise<number> {
-    if (this.directMode || !this.opts.sqliteStore) {
-      return this.getDirectPendingCount();
-    }
-    const pending = await this.opts.sqliteStore
-      .getPendingOutboxOperations(this.opts.workspaceKey)
-      .catch(() => []);
-    return pending.length;
+    return this.getDirectPendingCount();
   }
 
   isDirectPostgresMode(): boolean {
-    return this.directMode;
+    return true;
   }
 
   isPostgresAvailable(): boolean {
@@ -579,7 +569,7 @@ export class WorkspaceSyncController {
     return {
       pausedForPermanentError: this.syncPausedForPermanentError,
       permanentErrorCode: this.permanentErrorCode,
-      pendingCount: this.directMode ? pendingMemoryDraftsCount : this.pendingTemporaryOpsCount,
+      pendingCount: pendingMemoryDraftsCount,
       pendingMemoryDraftsCount,
       postgresAvailable: this.postgresAvailable,
       restoreError: this.restoreError,
@@ -618,12 +608,8 @@ export class WorkspaceSyncController {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
     }
-    if (this.directMode) {
-      if (hasPendingDrafts || !this.postgresAvailable) {
-        void this.coordinator.recheckConnection();
-      }
-    } else {
-      void this.refreshStatus();
+    if (hasPendingDrafts || !this.postgresAvailable) {
+      void this.coordinator.recheckConnection();
     }
     if (needsRestore) {
       void this.initializeAndRestore();
@@ -659,10 +645,7 @@ export class WorkspaceSyncController {
 
     this.opts.onSyncUiStateChange({
       detailedState,
-      storageEngine:
-        this.directMode || !this.opts.sqliteStore
-          ? 'postgres-direct'
-          : this.opts.sqliteStore.getEngineKind(),
+      storageEngine: 'postgres-direct',
       pendingOutboxCount,
       lastAcceptedSeqNo: this.lastAcceptedSeqNo,
       lastVerifiedSeqWatermark: this.lastVerifiedSeqWatermark,
@@ -1726,19 +1709,6 @@ export class WorkspaceSyncController {
       : null;
 
     try {
-      let lastVerifiedWatermark = 0;
-      let lastVerifiedManifestSha256: string | null = null;
-      let lastAcceptedSeqNo = 0;
-
-      if (!this.directMode && this.opts.sqliteStore) {
-        await this.opts.sqliteStore.migrateFromIndexedDbIfNeeded(this.opts.workspaceKey);
-        const meta = await this.opts.sqliteStore.getMeta(this.opts.workspaceKey);
-        this.lastSeenSeqNo = meta.lastAcceptedSeqNo;
-        lastVerifiedWatermark = meta.lastVerifiedWatermark;
-        lastVerifiedManifestSha256 = meta.lastVerifiedManifestSha256;
-        lastAcceptedSeqNo = meta.lastAcceptedSeqNo;
-      }
-
       const headers = await this.opts.getAuthHeaders();
       if (!headers.Authorization || this.destroyed) {
         this.restoring = false;
@@ -1749,17 +1719,7 @@ export class WorkspaceSyncController {
       }
 
       const qs = new URLSearchParams();
-      if (!this.directMode) {
-        if (lastVerifiedWatermark > 0) {
-          qs.set('localVerifiedWatermark', String(lastVerifiedWatermark));
-        }
-        if (lastVerifiedManifestSha256) {
-          qs.set('localManifestSha256', lastVerifiedManifestSha256);
-        }
-        if (lastAcceptedSeqNo > 0) {
-          qs.set('localLastSeqNo', String(lastAcceptedSeqNo));
-        }
-      } else if (
+      if (
         this.inMemorySnapshot !== null &&
         (this.lastAcceptedSeqNo > 0 || this.lastSeenSeqNo > 0 || this.lastVerifiedSeqWatermark > 0)
       ) {
@@ -1828,127 +1788,84 @@ export class WorkspaceSyncController {
               : 'postgres_only');
         this.applyStatusStateFromServer(data.state, data.openConflicts || []);
 
-        if (this.directMode || !this.opts.sqliteStore) {
-          this.hasCompletedInitialRestore = true;
-          const restoredRevs = buildRevisionMapFromRestore(data.pendingRecords);
-          const previousRevs = this.recordRevisions;
-          const previousSnapshot = this.inMemorySnapshot;
-          const mergedRevs = new Map<string, number>(previousRevs);
-          const preservedNewerRecords: Array<{ module: string; recordId: string; data: Record<string, unknown> }> = [];
+        this.hasCompletedInitialRestore = true;
+        const restoredRevs = buildRevisionMapFromRestore(data.pendingRecords);
+        const previousRevs = this.recordRevisions;
+        const previousSnapshot = this.inMemorySnapshot;
+        const mergedRevs = new Map<string, number>(previousRevs);
+        const preservedNewerRecords: Array<{ module: string; recordId: string; data: Record<string, unknown> }> = [];
 
-          for (const [key, restoredRev] of restoredRevs.entries()) {
-            const existingRev = previousRevs.get(key) ?? 0;
-            if (restoredRev >= existingRev) {
-              mergedRevs.set(key, restoredRev);
-            }
+        for (const [key, restoredRev] of restoredRevs.entries()) {
+          const existingRev = previousRevs.get(key) ?? 0;
+          if (restoredRev >= existingRev) {
+            mergedRevs.set(key, restoredRev);
           }
+        }
 
-          // Preserve any local server-confirmed edits whose revision advanced WHILE restore was in flight
-          if (previousSnapshot) {
-            for (const [key, existingRev] of previousRevs.entries()) {
-              const restoredRev = restoredRevs.get(key) ?? 0;
-              if (existingRev > restoredRev) {
-                const sep = key.indexOf('::');
-                if (sep > 0) {
-                  const mod = key.slice(0, sep);
-                  const recId = key.slice(sep + 2);
-                  const list = (previousSnapshot as unknown as Record<string, unknown>)[mod];
-                  if (Array.isArray(list)) {
-                    const idField = mod === 'crmHistory' ? 'eventKey' : 'id';
-                    const match = (list as Array<Record<string, unknown>>).find(
-                      (item) => String(item?.[idField] ?? item?.id ?? '') === recId
-                    );
-                    if (match) {
-                      preservedNewerRecords.push({ module: mod, recordId: recId, data: match });
-                    }
+        // Preserve any local server-confirmed edits whose revision advanced WHILE restore was in flight
+        if (previousSnapshot) {
+          for (const [key, existingRev] of previousRevs.entries()) {
+            const restoredRev = restoredRevs.get(key) ?? 0;
+            if (existingRev > restoredRev) {
+              const sep = key.indexOf('::');
+              if (sep > 0) {
+                const mod = key.slice(0, sep);
+                const recId = key.slice(sep + 2);
+                const list = (previousSnapshot as unknown as Record<string, unknown>)[mod];
+                if (Array.isArray(list)) {
+                  const idField = mod === 'crmHistory' ? 'eventKey' : 'id';
+                  const match = (list as Array<Record<string, unknown>>).find(
+                    (item) => String(item?.[idField] ?? item?.id ?? '') === recId
+                  );
+                  if (match) {
+                    preservedNewerRecords.push({ module: mod, recordId: recId, data: match });
                   }
                 }
               }
             }
           }
+        }
 
-          this.recordRevisions = mergedRevs;
-          let restoredSnapshot =
-            data.snapshot ??
-            (data.mode === 'incremental_delta' && previousSnapshot
-              ? previousSnapshot
-              : createEmptyWorkspaceSnapshot(this.opts.workspaceId));
-          if (
-            data.mode === 'incremental_delta' &&
-            !data.snapshot &&
-            Array.isArray(data.pendingOperations) &&
-            data.pendingOperations.length > 0
-          ) {
-            for (const op of data.pendingOperations) {
-              this.lastSeenSeqNo = Math.max(this.lastSeenSeqNo, op.seqNo);
-              restoredSnapshot = applyConfirmedRecordToSnapshot(restoredSnapshot, {
-                workspaceId: this.opts.workspaceId,
-                module: op.module,
-                recordId: op.recordId,
-                opType: op.opType,
-                data: op.payload,
-                isDeleted: op.opType === 'delete',
-              });
-            }
-          }
-          for (const newer of preservedNewerRecords) {
-            restoredSnapshot = applyConfirmedRecordToSnapshot(restoredSnapshot, {
-              workspaceId: this.opts.workspaceId,
-              module: newer.module,
-              recordId: newer.recordId,
-              opType: 'update',
-              data: newer.data,
-              isDeleted: Boolean(newer.data.deletedAt),
-            });
-          }
-          this.inMemorySnapshot = restoredSnapshot;
-          if (!this.destroyed) {
-            this.opts.onRemoteStateApplied(restoredSnapshot);
-          }
-          if (this.getDirectPendingCount() > 0) {
-            void this.coordinator.recheckConnection();
-          }
-        } else if (data.mode === 'full_reconcile' && data.snapshot) {
-          this.hasCompletedInitialRestore = true;
-          await this.opts.sqliteStore.seedBaselineSnapshot(this.opts.workspaceKey, data.snapshot, {
-            lastAcceptedSeqNo: data.state.lastAcceptedSeqNo,
-            lastVerifiedWatermark:
-              data.manifest?.watermarkSeq ?? data.state.lastVerifiedSeqWatermark,
-            lastVerifiedManifestSha256: data.manifest?.snapshotSha256 ?? null,
-            lastVerifiedAt: data.manifest?.verifiedAt ?? data.state.lastVerifiedAt,
-          });
-          const mergedLocal = await this.opts.sqliteStore.loadWorkspaceSnapshotFromSqlite(
-            this.opts.workspaceKey
-          );
-          if (mergedLocal && !this.destroyed) {
-            this.opts.onRemoteStateApplied(mergedLocal);
-          }
-        } else if (Array.isArray(data.pendingOperations) && data.pendingOperations.length > 0) {
-          this.hasCompletedInitialRestore = true;
-          let appliedAny = false;
+        this.recordRevisions = mergedRevs;
+        let restoredSnapshot =
+          data.snapshot ??
+          (data.mode === 'incremental_delta' && previousSnapshot
+            ? previousSnapshot
+            : createEmptyWorkspaceSnapshot(this.opts.workspaceId));
+        if (
+          data.mode === 'incremental_delta' &&
+          !data.snapshot &&
+          Array.isArray(data.pendingOperations) &&
+          data.pendingOperations.length > 0
+        ) {
           for (const op of data.pendingOperations) {
             this.lastSeenSeqNo = Math.max(this.lastSeenSeqNo, op.seqNo);
-            const ok = await this.opts.sqliteStore.applyRemoteOperation({
-              workspaceKey: this.opts.workspaceKey,
+            restoredSnapshot = applyConfirmedRecordToSnapshot(restoredSnapshot, {
+              workspaceId: this.opts.workspaceId,
               module: op.module,
               recordId: op.recordId,
               opType: op.opType,
-              resultingRevision: op.resultingRevision,
-              seqNo: op.seqNo,
-              payload: op.payload,
+              data: op.payload,
+              isDeleted: op.opType === 'delete',
             });
-            if (ok) appliedAny = true;
           }
-          if (appliedAny) {
-            const updatedLocal = await this.opts.sqliteStore.loadWorkspaceSnapshotFromSqlite(
-              this.opts.workspaceKey
-            );
-            if (updatedLocal && !this.destroyed) {
-              this.opts.onRemoteStateApplied(updatedLocal);
-            }
-          }
-        } else {
-          this.hasCompletedInitialRestore = true;
+        }
+        for (const newer of preservedNewerRecords) {
+          restoredSnapshot = applyConfirmedRecordToSnapshot(restoredSnapshot, {
+            workspaceId: this.opts.workspaceId,
+            module: newer.module,
+            recordId: newer.recordId,
+            opType: 'update',
+            data: newer.data,
+            isDeleted: Boolean(newer.data.deletedAt),
+          });
+        }
+        this.inMemorySnapshot = restoredSnapshot;
+        if (!this.destroyed) {
+          this.opts.onRemoteStateApplied(restoredSnapshot);
+        }
+        if (this.getDirectPendingCount() > 0) {
+          void this.coordinator.recheckConnection();
         }
       }
     } catch (err) {
@@ -1970,9 +1887,6 @@ export class WorkspaceSyncController {
     if (!restoreSucceeded || this.destroyed || this.syncPausedForPermanentError) return;
 
     this.emitUiState(await this.getCurrentPendingOutboxCount());
-    if (!this.directMode) {
-      await this.flushOutbox();
-    }
     await this.connectSseStream();
   }
 
@@ -2170,173 +2084,16 @@ export class WorkspaceSyncController {
     }
   }
 
-  scheduleFlush(delayMs = 150): void {
-    if (this.directMode || this.destroyed || this.syncPausedForPermanentError) return;
-    if (this.flushTimer) clearTimeout(this.flushTimer);
-    this.flushTimer = setTimeout(() => {
-      void this.flushOutbox();
-    }, delayMs);
+  scheduleFlush(_delayMs = 150): void {
+    // Direct PostgreSQL mode submits mutations immediately via onlineSaveCoordinator.
   }
 
   async flushOutbox(): Promise<void> {
-    if (this.directMode || !this.opts.sqliteStore) {
-      this.emitUiState(this.getDirectPendingCount());
-      return;
+    if (this.destroyed || this.syncPausedForPermanentError) return;
+    if (this.getDirectPendingCount() > 0) {
+      await this.coordinator.recheckConnection();
     }
-    if (this.destroyed || this.flushing || this.syncPausedForPermanentError) return;
-    this.flushing = true;
-    try {
-      const pending = await this.opts.sqliteStore.getPendingOutboxOperations(
-        this.opts.workspaceKey
-      );
-      this.emitUiState(pending.length);
-      if (pending.length === 0) return;
-
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        this.emitUiState(pending.length);
-        return;
-      }
-
-      const headers = await this.opts.getAuthHeaders();
-      if (!headers.Authorization) return;
-
-      for (const op of pending) {
-        if (this.destroyed || this.syncPausedForPermanentError) return;
-        const sent = await this.sendSingleOutboxOp(op, headers);
-        if (!sent) {
-          break;
-        }
-      }
-
-      const remaining = await this.opts.sqliteStore.getPendingOutboxOperations(
-        this.opts.workspaceKey
-      );
-      this.emitUiState(remaining.length);
-    } finally {
-      this.flushing = false;
-    }
-  }
-
-  private async sendSingleOutboxOp(
-    op: LocalSqliteOutboxOp,
-    headers: Record<string, string>
-  ): Promise<boolean> {
-    const sqliteStore = this.opts.sqliteStore;
-    if (!sqliteStore) return false;
-    try {
-      const resp = await this.fetchImpl(
-        `/api/workspaces/${encodeURIComponent(this.opts.workspaceId)}/sync/operations`,
-        {
-          method: 'POST',
-          headers: {
-            ...headers,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            operationId: op.operationId,
-            idempotencyKey: op.operationId,
-            module: op.module,
-            recordId: op.recordId,
-            opType: op.opType,
-            baseRevision: op.baseRevision,
-            payload: op.payload,
-            changedFields: op.changedFields,
-            baseSnapshot: op.baseSnapshot,
-            clientCreatedAt: op.clientCreatedAt,
-          }),
-        }
-      );
-
-      if (isPermanentSyncErrorStatus(resp.status)) {
-        this.syncPausedForPermanentError = true;
-        this.permanentErrorCode = resp.status;
-        await sqliteStore.markOutboxOperationFailed({
-          workspaceKey: this.opts.workspaceKey,
-          operationId: op.operationId,
-          errorMessage: `Permanent sync error (${resp.status}). Sync paused.`,
-        });
-        return false;
-      }
-
-      if (isTransientSyncErrorStatus(resp.status)) {
-        this.postgresAvailable = false;
-        await sqliteStore.markOutboxOperationFailed({
-          workspaceKey: this.opts.workspaceKey,
-          operationId: op.operationId,
-          errorMessage:
-            resp.status === 503
-              ? 'PostgreSQL temporary sync unavailable.'
-              : `PostgreSQL temporary sync error (${resp.status}).`,
-        });
-        return false;
-      }
-
-      if (resp.status === 409) {
-        this.postgresAvailable = true;
-        const body = (await resp.json()) as {
-          conflict?: SyncConflictUiRecord;
-          state?: SyncStatusApiResponse['state'];
-        };
-        if (body.conflict) {
-          await sqliteStore.recordConflictFromServer({
-            workspaceKey: this.opts.workspaceKey,
-            operationId: op.operationId,
-            conflict: body.conflict,
-          });
-          this.openConflicts = [
-            body.conflict,
-            ...this.openConflicts.filter((c) => c.conflictId !== body.conflict!.conflictId),
-          ];
-        }
-        if (body.state) {
-          this.applyStatusStateFromServer(body.state, this.openConflicts);
-        }
-        return true;
-      }
-
-      if (!resp.ok) {
-        const errBody = (await resp.json().catch(() => ({}))) as { error?: string };
-        await sqliteStore.markOutboxOperationFailed({
-          workspaceKey: this.opts.workspaceKey,
-          operationId: op.operationId,
-          errorMessage: errBody.error || `Sync failed (${resp.status}).`,
-        });
-        return false;
-      }
-
-      this.postgresAvailable = true;
-      const ack = (await resp.json()) as {
-        operation: { seqNo: number; resultingRevision: number; payload: Record<string, unknown> };
-        record?: { data?: Record<string, unknown>; currentRevision?: number };
-        state?: SyncStatusApiResponse['state'];
-      };
-      this.processedOpIds.add(op.operationId);
-      this.lastSeenSeqNo = Math.max(this.lastSeenSeqNo, ack.operation.seqNo);
-      this.pendingTemporaryOpsCount += 1;
-
-      await sqliteStore.markOutboxOperationAcked({
-        workspaceKey: this.opts.workspaceKey,
-        operationId: op.operationId,
-        module: op.module,
-        recordId: op.recordId,
-        resultingRevision: ack.record?.currentRevision ?? ack.operation.resultingRevision,
-        seqNo: ack.operation.seqNo,
-        mergedData: ack.record?.data,
-      });
-
-      if (ack.state) {
-        this.applyStatusStateFromServer(ack.state, this.openConflicts);
-      }
-      return true;
-    } catch {
-      this.postgresAvailable = false;
-      await sqliteStore.markOutboxOperationFailed({
-        workspaceKey: this.opts.workspaceKey,
-        operationId: op.operationId,
-        errorMessage: 'Network error while synchronizing operation.',
-      });
-      return false;
-    }
+    this.emitUiState(this.getDirectPendingCount());
   }
 
   async resolveConflict(params: {
@@ -2376,59 +2133,34 @@ export class WorkspaceSyncController {
       state?: SyncStatusApiResponse['state'];
     };
 
-    if (this.directMode || !this.opts.sqliteStore) {
-      this.resolvedConflictIds.add(params.conflictId);
-      this.processedOpIds.add(body.operation.operationId);
-      this.lastSeenSeqNo = Math.max(this.lastSeenSeqNo, body.operation.seqNo);
-      const revKey = recordRevisionKey(body.operation.module, body.operation.recordId);
-      const prevRev = this.recordRevisions.get(revKey) ?? 0;
-      this.recordRevisions.set(revKey, Math.max(prevRev, body.operation.resultingRevision));
-      this.inMemorySnapshot = applyConfirmedRecordToSnapshot(this.inMemorySnapshot, {
-        workspaceId: this.opts.workspaceId,
-        module: body.operation.module,
-        recordId: body.operation.recordId,
-        opType: body.operation.opType,
-        data: body.operation.payload,
-        isDeleted: body.operation.opType === 'delete',
-      });
-      this.openConflicts = this.openConflicts.filter((c) => c.conflictId !== params.conflictId);
-      for (const [draftId, meta] of this.directDraftMeta.entries()) {
-        if (meta.conflict?.conflictId === params.conflictId) {
-          this.directDraftMeta.delete(draftId);
-          this.coordinator.discardPendingDraft(draftId);
-        }
-      }
-      if (body.state) {
-        this.applyStatusStateFromServer(body.state, this.openConflicts);
-      }
-      if (this.inMemorySnapshot && !this.destroyed) {
-        this.opts.onRemoteStateApplied(this.inMemorySnapshot);
-      }
-      this.emitUiState(this.getDirectPendingCount());
-      return true;
-    }
-
-    await this.opts.sqliteStore.removeConflict(this.opts.workspaceKey, params.conflictId);
-    await this.opts.sqliteStore.applyRemoteOperation({
-      workspaceKey: this.opts.workspaceKey,
+    this.resolvedConflictIds.add(params.conflictId);
+    this.processedOpIds.add(body.operation.operationId);
+    this.lastSeenSeqNo = Math.max(this.lastSeenSeqNo, body.operation.seqNo);
+    const revKey = recordRevisionKey(body.operation.module, body.operation.recordId);
+    const prevRev = this.recordRevisions.get(revKey) ?? 0;
+    this.recordRevisions.set(revKey, Math.max(prevRev, body.operation.resultingRevision));
+    this.inMemorySnapshot = applyConfirmedRecordToSnapshot(this.inMemorySnapshot, {
+      workspaceId: this.opts.workspaceId,
       module: body.operation.module,
       recordId: body.operation.recordId,
       opType: body.operation.opType,
-      resultingRevision: body.operation.resultingRevision,
-      seqNo: body.operation.seqNo,
-      payload: body.operation.payload,
+      data: body.operation.payload,
+      isDeleted: body.operation.opType === 'delete',
     });
     this.openConflicts = this.openConflicts.filter((c) => c.conflictId !== params.conflictId);
-    const snap = await this.opts.sqliteStore.loadWorkspaceSnapshotFromSqlite(
-      this.opts.workspaceKey
-    );
-    if (snap) {
-      this.opts.onRemoteStateApplied(snap);
+    for (const [draftId, meta] of this.directDraftMeta.entries()) {
+      if (meta.conflict?.conflictId === params.conflictId) {
+        this.directDraftMeta.delete(draftId);
+        this.coordinator.discardPendingDraft(draftId);
+      }
     }
-    const pending = await this.opts.sqliteStore.getPendingOutboxOperations(
-      this.opts.workspaceKey
-    );
-    this.emitUiState(pending.length);
+    if (body.state) {
+      this.applyStatusStateFromServer(body.state, this.openConflicts);
+    }
+    if (this.inMemorySnapshot && !this.destroyed) {
+      this.opts.onRemoteStateApplied(this.inMemorySnapshot);
+    }
+    this.emitUiState(this.getDirectPendingCount());
     return true;
   }
 
@@ -2647,47 +2379,25 @@ export class WorkspaceSyncController {
     this.lastSeenSeqNo = Math.max(this.lastSeenSeqNo, op.seqNo);
     this.lastAcceptedSeqNo = Math.max(this.lastAcceptedSeqNo, op.seqNo);
 
-    if (this.directMode || !this.opts.sqliteStore) {
-      const revKey = recordRevisionKey(op.module, op.recordId);
-      const existingRev = this.recordRevisions.get(revKey) ?? 0;
-      if (op.resultingRevision < existingRev) {
-        return false;
-      }
-      this.recordRevisions.set(revKey, Math.max(existingRev, op.resultingRevision));
-      this.inMemorySnapshot = applyConfirmedRecordToSnapshot(this.inMemorySnapshot, {
-        workspaceId: this.opts.workspaceId,
-        module: op.module,
-        recordId: op.recordId,
-        opType: op.opType,
-        data: op.payload,
-        isDeleted: op.opType === 'delete',
-      });
-      if (this.inMemorySnapshot && !this.destroyed) {
-        this.opts.onRemoteStateApplied(this.inMemorySnapshot);
-      }
-      this.emitUiState(this.getDirectPendingCount());
-      return true;
+    const revKey = recordRevisionKey(op.module, op.recordId);
+    const existingRev = this.recordRevisions.get(revKey) ?? 0;
+    if (op.resultingRevision < existingRev) {
+      return false;
     }
-
-    const applied = await this.opts.sqliteStore.applyRemoteOperation({
-      workspaceKey: this.opts.workspaceKey,
+    this.recordRevisions.set(revKey, Math.max(existingRev, op.resultingRevision));
+    this.inMemorySnapshot = applyConfirmedRecordToSnapshot(this.inMemorySnapshot, {
+      workspaceId: this.opts.workspaceId,
       module: op.module,
       recordId: op.recordId,
       opType: op.opType,
-      resultingRevision: op.resultingRevision,
-      seqNo: op.seqNo,
-      payload: op.payload,
+      data: op.payload,
+      isDeleted: op.opType === 'delete',
     });
-    if (applied) {
-      const snap = await this.opts.sqliteStore.loadWorkspaceSnapshotFromSqlite(
-        this.opts.workspaceKey
-      );
-      if (snap && !this.destroyed) {
-        this.opts.onRemoteStateApplied(snap);
-      }
+    if (this.inMemorySnapshot && !this.destroyed) {
+      this.opts.onRemoteStateApplied(this.inMemorySnapshot);
     }
-    this.emitUiState(await this.getCurrentPendingOutboxCount());
-    return applied;
+    this.emitUiState(this.getDirectPendingCount());
+    return true;
   }
 
   async connectSseStream(): Promise<void> {
@@ -2763,9 +2473,6 @@ export class WorkspaceSyncController {
         this.syncPausedForPermanentError = false;
         this.permanentErrorCode = null;
         this.emitUiState(await this.getCurrentPendingOutboxCount());
-        if (!this.directMode) {
-          void this.flushOutbox();
-        }
       });
 
       es.addEventListener('sync.operation', async (event) => {
@@ -2789,12 +2496,6 @@ export class WorkspaceSyncController {
         try {
           const conflict = JSON.parse((event as MessageEvent).data) as SyncConflictUiRecord;
           if (this.resolvedConflictIds.has(conflict.conflictId)) return;
-          if (!this.directMode && this.opts.sqliteStore) {
-            await this.opts.sqliteStore.recordConflictFromServer({
-              workspaceKey: this.opts.workspaceKey,
-              conflict,
-            });
-          }
           this.openConflicts = [
             conflict,
             ...this.openConflicts.filter((c) => c.conflictId !== conflict.conflictId),
@@ -2812,12 +2513,6 @@ export class WorkspaceSyncController {
           };
           if (payload.conflict) {
             this.resolvedConflictIds.add(payload.conflict.conflictId);
-            if (!this.directMode && this.opts.sqliteStore) {
-              await this.opts.sqliteStore.removeConflict(
-                this.opts.workspaceKey,
-                payload.conflict.conflictId
-              );
-            }
             this.openConflicts = this.openConflicts.filter(
               (c) => c.conflictId !== payload.conflict!.conflictId
             );

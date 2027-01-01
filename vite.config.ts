@@ -44,7 +44,6 @@ export default defineConfig(() => {
         'react/jsx-runtime',
         'react/jsx-dev-runtime',
       ],
-      exclude: ['@sqlite.org/sqlite-wasm'],
     },
     resolve: {
       dedupe: ['react', 'react-dom'],
