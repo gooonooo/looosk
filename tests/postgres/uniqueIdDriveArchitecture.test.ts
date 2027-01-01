@@ -16,6 +16,7 @@ import type { PostgresExecutor, PostgresQueryable } from '../../src/lib/postgres
 import { createPostgresSyncHub } from '../../src/lib/postgresSyncHub.ts';
 import { createStage2DriveSyncEngine } from '../../src/lib/stage2DriveSyncEngine.ts';
 import { createWorkspaceDriveProvisioner } from '../../src/lib/workspaceDriveProvisioner.ts';
+import { resolveEffectiveDriveDeletePolicy } from '../../src/lib/driveProtectionPolicy.ts';
 import { WorkspaceDriveRepository } from '../../src/lib/workspaceDriveRepository.ts';
 
 function createPgliteExecutor(db: PGlite): PostgresExecutor {
@@ -521,6 +522,7 @@ describe('Complete Unique-ID-Based Identity and Google Drive Architecture', () =
         rootFolderId: rootId,
         driveAccountEmail: 'admin@acme.test',
       }),
+      checkDeletePolicy: async () => resolveEffectiveDriveDeletePolicy({ workspaceOverride: true }),
     });
     await provisioner.provisionWorkspaceRootAndAdmin({
       workspaceId: wsId,

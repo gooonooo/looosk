@@ -23,6 +23,7 @@ import { runPostgresSyncMigrations } from '../../src/lib/postgresMigrations';
 import { createPgliteExecutor } from '../../src/lib/postgresPool';
 import type { RedisLockBackend } from '../../src/lib/redisLock';
 import { createServerByosBroker } from '../../src/lib/serverByosBroker';
+import { resolveEffectiveDriveDeletePolicy } from '../../src/lib/driveProtectionPolicy';
 import { TeamHubService } from '../../src/lib/teamHubService';
 import {
   WorkspaceDriveAccessError,
@@ -1220,6 +1221,7 @@ describe('Stage 2 Remediation — Security, OAuth, Folder Integrity & Lifecycle'
       const provisioner = createWorkspaceDriveProvisioner({
         repository: repo,
         fetchImpl: drive.fetchImpl,
+        checkDeletePolicy: async () => resolveEffectiveDriveDeletePolicy({ workspaceOverride: true }),
       });
 
       const ws1Root = await provisioner.provisionWorkspaceRootAndAdmin({

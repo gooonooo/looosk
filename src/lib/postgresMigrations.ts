@@ -869,6 +869,119 @@ export const POSTGRES_SYNC_MIGRATIONS: readonly PostgresMigrationDefinition[] = 
          ADD COLUMN IF NOT EXISTS handover_role TEXT`,
     ],
   },
+  {
+    version: 15,
+    name: '015_phase4_integrity_fks_and_admin_invariant',
+    statements: [
+      // Supporting indexes for FK lookups, handover lease recovery, and outbox joins
+      `CREATE INDEX IF NOT EXISTS idx_ws_processed_payments_ws
+         ON workspace_processed_payments (workspace_id)`,
+      `CREATE INDEX IF NOT EXISTS idx_ws_admin_transfers_ws_status
+         ON workspace_admin_transfers (workspace_id, status)`,
+      `CREATE INDEX IF NOT EXISTS idx_ws_drive_handover_mig_lease
+         ON workspace_drive_handover_migrations (status, lease_expires_at)`,
+      `CREATE INDEX IF NOT EXISTS idx_ws_staff_departures_outbox
+         ON workspace_staff_departures (outbox_id)
+         WHERE outbox_id IS NOT NULL`,
+      `CREATE INDEX IF NOT EXISTS idx_ws_invite_redemptions_ws_user
+         ON workspace_invite_redemptions (workspace_id, user_id)`,
+
+      // Safe non-destructive foreign keys: created NOT VALID so pre-existing legacy orphan rows
+      // never fail migration or delete customer data, and VALIDATED only when zero orphans exist.
+      `DO $$
+      DECLARE
+        rec RECORD;
+        orphan_count BIGINT;
+      BEGIN
+        FOR rec IN SELECT * FROM (VALUES
+          ('workspace_records', 'fk_ws_records_admin_account', 'company_admin_uid', 'workspace_accounts', 'uid', 'NO ACTION'),
+          ('workspace_memberships', 'fk_ws_memberships_workspace', 'workspace_id', 'workspace_records', 'workspace_id', 'RESTRICT'),
+          ('workspace_memberships', 'fk_ws_memberships_account', 'user_id', 'workspace_accounts', 'uid', 'RESTRICT'),
+          ('workspace_processed_payments', 'fk_ws_processed_payments_workspace', 'workspace_id', 'workspace_records', 'workspace_id', 'RESTRICT'),
+          ('workspace_invite_codes', 'fk_ws_invite_codes_workspace', 'workspace_id', 'workspace_records', 'workspace_id', 'RESTRICT'),
+          ('workspace_invite_redemptions', 'fk_ws_invite_redemptions_invite', 'invite_id', 'workspace_invite_codes', 'id', 'RESTRICT'),
+          ('workspace_invite_redemptions', 'fk_ws_invite_redemptions_workspace', 'workspace_id', 'workspace_records', 'workspace_id', 'RESTRICT'),
+          ('workspace_admin_transfers', 'fk_ws_admin_transfers_workspace', 'workspace_id', 'workspace_records', 'workspace_id', 'RESTRICT'),
+          ('workspace_drive_handover_migrations', 'fk_ws_drive_handover_migrations_workspace', 'workspace_id', 'workspace_records', 'workspace_id', 'RESTRICT'),
+          ('workspace_drive_handover_items', 'fk_ws_drive_handover_items_migration', 'migration_id', 'workspace_drive_handover_migrations', 'id', 'CASCADE'),
+          ('workspace_authority_outbox', 'fk_ws_authority_outbox_workspace', 'workspace_id', 'workspace_records', 'workspace_id', 'RESTRICT'),
+          ('workspace_staff_departures', 'fk_ws_staff_departures_workspace', 'workspace_id', 'workspace_records', 'workspace_id', 'RESTRICT')
+        ) AS t(tbl, cname, col, ref_tbl, ref_col, on_del)
+        LOOP
+          IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint c
+            JOIN pg_class cl ON cl.oid = c.conrelid
+            JOIN pg_namespace ns ON ns.oid = cl.relnamespace
+            WHERE ns.nspname = current_schema()
+              AND cl.relname = rec.tbl
+              AND c.conname = rec.cname
+          ) THEN
+            EXECUTE format(
+              'ALTER TABLE %I ADD CONSTRAINT %I FOREIGN KEY (%I) REFERENCES %I (%I) ON DELETE %s NOT VALID',
+              rec.tbl, rec.cname, rec.col, rec.ref_tbl, rec.ref_col, rec.on_del
+            );
+          END IF;
+
+          EXECUTE format(
+            'SELECT COUNT(*) FROM %I child WHERE child.%I IS NOT NULL AND NOT EXISTS (SELECT 1 FROM %I parent WHERE parent.%I = child.%I)',
+            rec.tbl, rec.col, rec.ref_tbl, rec.ref_col, rec.col
+          ) INTO orphan_count;
+
+          IF orphan_count = 0 THEN
+            EXECUTE format('ALTER TABLE %I VALIDATE CONSTRAINT %I', rec.tbl, rec.cname);
+          END IF;
+        END LOOP;
+      END
+      $$`,
+
+      // Transaction-aware deferred constraint trigger enforcing >= 1 active Company Admin
+      // on every workspace present in workspace_records (paired with unique partial index
+      // idx_ws_memberships_single_active_admin which enforces <= 1 active Company Admin).
+      `CREATE OR REPLACE FUNCTION veylo_enforce_active_company_admin()
+      RETURNS TRIGGER AS $$
+      DECLARE
+        target_ws_id TEXT;
+        ws_exists BOOLEAN;
+        active_admin_count INTEGER;
+      BEGIN
+        target_ws_id := COALESCE(NEW.workspace_id, OLD.workspace_id);
+        IF target_ws_id IS NULL THEN
+          RETURN NULL;
+        END IF;
+
+        SELECT EXISTS (
+          SELECT 1 FROM workspace_records WHERE workspace_id = target_ws_id
+        ) INTO ws_exists;
+
+        IF NOT ws_exists THEN
+          RETURN NULL;
+        END IF;
+
+        SELECT COUNT(*)::int
+        INTO active_admin_count
+        FROM workspace_memberships
+        WHERE workspace_id = target_ws_id
+          AND role = 'company_admin'
+          AND status = 'active';
+
+        IF active_admin_count < 1 THEN
+          RAISE EXCEPTION 'Workspace % must retain exactly one active Company Admin (found 0 at commit).', target_ws_id
+            USING ERRCODE = '23514';
+        END IF;
+
+        RETURN NULL;
+      END;
+      $$ LANGUAGE plpgsql`,
+
+      `DROP TRIGGER IF EXISTS trg_ws_memberships_ensure_active_admin ON workspace_memberships`,
+
+      `CREATE CONSTRAINT TRIGGER trg_ws_memberships_ensure_active_admin
+       AFTER INSERT OR UPDATE OR DELETE ON workspace_memberships
+       DEFERRABLE INITIALLY DEFERRED
+       FOR EACH ROW
+       EXECUTE FUNCTION veylo_enforce_active_company_admin()`,
+    ],
+  },
 ];
 
 export async function runPostgresSyncMigrations(
@@ -903,6 +1016,29 @@ export async function runPostgresSyncMigrations(
         }
         const isLivePg = executor.backendKind === 'pg';
         for (const stmt of migration.statements) {
+          // On live PostgreSQL, recover from any previously interrupted CREATE INDEX CONCURRENTLY
+          // that left an INVALID index before re-issuing CREATE INDEX CONCURRENTLY IF NOT EXISTS.
+          if (isLivePg) {
+            const idxMatch = stmt.match(
+              /CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+IF\s+NOT\s+EXISTS\s+([a-zA-Z0-9_]+)/i
+            );
+            if (idxMatch?.[1]) {
+              const idxName = idxMatch[1];
+              const invalidCheck = await executor.query<{ index_name: string }>(
+                `SELECT c.relname AS index_name
+                 FROM pg_index i
+                 JOIN pg_class c ON c.oid = i.indexrelid
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = current_schema()
+                   AND c.relname = $1
+                   AND i.indisvalid = FALSE`,
+                [idxName]
+              );
+              if (invalidCheck.rows.length > 0) {
+                await executor.query(`DROP INDEX CONCURRENTLY IF EXISTS "${idxName}"`);
+              }
+            }
+          }
           const sql = isLivePg
             ? stmt
             : stmt.replace(/CREATE\s+INDEX\s+CONCURRENTLY\s+IF\s+NOT\s+EXISTS/gi, 'CREATE INDEX IF NOT EXISTS');
@@ -985,12 +1121,72 @@ export const REQUIRED_SYNC_TABLES = [
   'workspace_staff_departures',
 ] as const;
 
+export const REQUIRED_SCHEMA_COLUMNS: ReadonlyArray<{ table: string; column: string }> = [
+  // Migration 014 OAuth pending state columns
+  { table: 'oauth_pending_states', column: 'purpose' },
+  { table: 'oauth_pending_states', column: 'handover_migration_id' },
+  { table: 'oauth_pending_states', column: 'handover_role' },
+  // Migration 014 handover checkpoint & lease columns
+  { table: 'workspace_drive_handover_migrations', column: 'source_token_ref' },
+  { table: 'workspace_drive_handover_migrations', column: 'destination_token_ref' },
+  { table: 'workspace_drive_handover_migrations', column: 'pending_folder_queue_json' },
+  { table: 'workspace_drive_handover_migrations', column: 'lease_owner' },
+  { table: 'workspace_drive_handover_migrations', column: 'lease_expires_at' },
+  { table: 'workspace_drive_handover_items', column: 'resumable_session_uri' },
+  { table: 'workspace_drive_handover_items', column: 'bytes_transferred' },
+  { table: 'workspace_drive_handover_items', column: 'verified_at' },
+  // Migration 013 authority outbox columns
+  { table: 'workspace_authority_outbox', column: 'status' },
+  { table: 'workspace_authority_outbox', column: 'lease_owner' },
+  { table: 'workspace_authority_outbox', column: 'lease_expires_at' },
+  { table: 'workspace_authority_outbox', column: 'next_retry_at' },
+  { table: 'workspace_authority_outbox', column: 'firestore_synced' },
+  { table: 'workspace_authority_outbox', column: 'claims_updated' },
+  { table: 'workspace_authority_outbox', column: 'tokens_revoked' },
+];
+
+export const REQUIRED_SCHEMA_INDEXES = [
+  'idx_sync_records_ws_mod_active_seq',
+  'idx_sync_ops_ws_unsynced_seq',
+  'idx_ws_memberships_single_active_admin',
+  'idx_ws_authority_outbox_op_entity',
+  'idx_ws_authority_outbox_due',
+  'idx_ws_drive_handover_active',
+  'idx_ws_drive_handover_mig_lease',
+  'idx_ws_admin_transfers_active',
+] as const;
+
+export const REQUIRED_SCHEMA_FOREIGN_KEYS = [
+  'fk_ws_memberships_workspace',
+  'fk_ws_memberships_account',
+  'fk_ws_processed_payments_workspace',
+  'fk_ws_invite_codes_workspace',
+  'fk_ws_invite_redemptions_invite',
+  'fk_ws_invite_redemptions_workspace',
+  'fk_ws_admin_transfers_workspace',
+  'fk_ws_drive_handover_migrations_workspace',
+  'fk_ws_drive_handover_items_migration',
+  'fk_ws_authority_outbox_workspace',
+  'fk_ws_staff_departures_workspace',
+  'fk_ws_records_admin_account',
+] as const;
+
+export const REQUIRED_SCHEMA_TRIGGERS = [
+  'trg_ws_memberships_ensure_active_admin',
+] as const;
+
 export interface PostgresMigrationStatus {
   currentVersion: number;
   latestExpectedVersion: number;
   appliedVersions: number[];
   requiredTablesPresent: boolean;
   missingTables: string[];
+  missingColumns: string[];
+  missingIndexes: string[];
+  invalidIndexes: string[];
+  missingForeignKeys: string[];
+  unvalidatedConstraints: string[];
+  missingTriggers: string[];
   upToDate: boolean;
 }
 
@@ -1020,14 +1216,89 @@ export async function getPostgresMigrationStatus(
     appliedVersions = migRes.rows.map((r) => Number(r.version));
   }
 
+  const colTables = [...new Set(REQUIRED_SCHEMA_COLUMNS.map((c) => c.table))];
+  const colsRes = await executor.query<{ table_name: string; column_name: string }>(
+    `SELECT table_name, column_name
+     FROM information_schema.columns
+     WHERE table_schema = current_schema()
+       AND table_name = ANY($1::text[])`,
+    [colTables]
+  );
+  const presentCols = new Set(colsRes.rows.map((r) => `${r.table_name}.${r.column_name}`));
+  const missingColumns = REQUIRED_SCHEMA_COLUMNS
+    .filter((c) => !presentCols.has(`${c.table}.${c.column}`))
+    .map((c) => `${c.table}.${c.column}`);
+
+  const idxRes = await executor.query<{ index_name: string; indisvalid: boolean }>(
+    `SELECT c.relname AS index_name, i.indisvalid
+     FROM pg_index i
+     JOIN pg_class c ON c.oid = i.indexrelid
+     JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = current_schema()`
+  );
+  const validIndexes = new Set<string>();
+  const invalidIndexes: string[] = [];
+  const allIndexes = new Set<string>();
+  for (const row of idxRes.rows) {
+    const name = String(row.index_name);
+    allIndexes.add(name);
+    if (row.indisvalid) {
+      validIndexes.add(name);
+    } else {
+      invalidIndexes.push(name);
+    }
+  }
+  const missingIndexes = REQUIRED_SCHEMA_INDEXES.filter((idx) => !allIndexes.has(idx));
+
+  const fkRes = await executor.query<{ conname: string; convalidated: boolean }>(
+    `SELECT c.conname, c.convalidated
+     FROM pg_constraint c
+     JOIN pg_class cl ON cl.oid = c.conrelid
+     JOIN pg_namespace ns ON ns.oid = cl.relnamespace
+     WHERE ns.nspname = current_schema()
+       AND c.contype = 'f'`
+  );
+  const fkSet = new Set(fkRes.rows.map((r) => String(r.conname)));
+  const missingForeignKeys = REQUIRED_SCHEMA_FOREIGN_KEYS.filter((fk) => !fkSet.has(fk));
+  const unvalidatedConstraints = fkRes.rows
+    .filter((r) => !r.convalidated)
+    .map((r) => String(r.conname));
+
+  const trgRes = await executor.query<{ tgname: string }>(
+    `SELECT t.tgname
+     FROM pg_trigger t
+     JOIN pg_class cl ON cl.oid = t.tgrelid
+     JOIN pg_namespace ns ON ns.oid = cl.relnamespace
+     WHERE ns.nspname = current_schema()
+       AND NOT t.tgisinternal
+       AND t.tgname = ANY($1::text[])`,
+    [REQUIRED_SCHEMA_TRIGGERS]
+  );
+  const trgSet = new Set(trgRes.rows.map((r) => String(r.tgname)));
+  const missingTriggers = REQUIRED_SCHEMA_TRIGGERS.filter((t) => !trgSet.has(t));
+
   const currentVersion = appliedVersions.reduce((max, v) => Math.max(max, v), 0);
   const requiredTablesPresent = missingTables.length === 0;
+  const schemaHealthy =
+    requiredTablesPresent &&
+    missingColumns.length === 0 &&
+    missingIndexes.length === 0 &&
+    invalidIndexes.length === 0 &&
+    missingForeignKeys.length === 0 &&
+    missingTriggers.length === 0;
+
   return {
     currentVersion,
     latestExpectedVersion,
     appliedVersions,
     requiredTablesPresent,
     missingTables,
-    upToDate: requiredTablesPresent && currentVersion >= latestExpectedVersion,
+    missingColumns,
+    missingIndexes,
+    invalidIndexes,
+    missingForeignKeys,
+    unvalidatedConstraints,
+    missingTriggers,
+    upToDate: schemaHealthy && currentVersion >= latestExpectedVersion,
   };
 }

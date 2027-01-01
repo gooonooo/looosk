@@ -339,6 +339,7 @@ import { createSyncApiRouter } from './src/lib/syncApiRouter.ts';
 import { resolveDrivePersistenceIdleConfig } from './src/lib/drivePersistenceConfig.ts';
 import {
   createWorkspaceLifecycleService,
+  recordOwnershipAuditEvent,
   WorkspaceLifecycleError,
 } from './src/lib/workspaceLifecycleService.ts';
 import {
@@ -368,7 +369,12 @@ import {
   StaffDepartureError,
 } from './src/lib/staffDepartureDriveService.ts';
 import {
+  createDriveHandoverQueue,
+  type DriveHandoverQueue,
+} from './src/lib/driveHandoverQueue.ts';
+import {
   createWorkspaceAuthorityOutboxService,
+  enqueueAuthorityOutboxInTx,
   type AuthoritySyncStepOutcome,
   type WorkspaceAuthorityOutboxService,
 } from './src/lib/workspaceAuthorityOutboxService.ts';
@@ -2672,6 +2678,66 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   const driveHandoverService = postgresExecutor
     ? createDriveHandoverService(postgresExecutor)
     : null;
+  let buildDriveHandoverAdapterRef: ((migration: DriveHandoverMigration) => DriveHandoverAdapter) | null = null;
+  let doesConnectionBelongToDepartingRef: ((workspaceId: string, sourceOwnerUid: string) => Promise<boolean>) | null = null;
+  const driveHandoverQueue: DriveHandoverQueue | null = driveHandoverService
+    ? createDriveHandoverQueue({
+        handoverService: driveHandoverService,
+        processPhase: async (jobData) => {
+          const { migration } = await driveHandoverService.getMigration({
+            workspaceId: jobData.workspaceId,
+            callerUid: jobData.requestedByUid,
+            migrationId: jobData.migrationId,
+          });
+          if (!buildDriveHandoverAdapterRef) {
+            throw new Error('Drive handover adapter factory is not initialized.');
+          }
+          const adapter = buildDriveHandoverAdapterRef(migration);
+          const existingBelongsToDeparting = doesConnectionBelongToDepartingRef
+            ? await doesConnectionBelongToDepartingRef(jobData.workspaceId, migration.sourceOwnerUid)
+            : false;
+          const requireOAuthBinding =
+            jobData.requireOAuthBinding ??
+            ((migration.driveType !== 'shared_drive' && migration.driveType !== 'unknown') ||
+              (migration.driveType === 'shared_drive' && existingBelongsToDeparting));
+          if (jobData.phase === 'inventory') {
+            return driveHandoverService.runInventory({
+              workspaceId: jobData.workspaceId,
+              callerUid: jobData.requestedByUid,
+              migrationId: jobData.migrationId,
+              adapter,
+              requireOAuthBinding,
+            });
+          }
+          if (jobData.phase === 'execute') {
+            return driveHandoverService.executeTransfers({
+              workspaceId: jobData.workspaceId,
+              callerUid: jobData.requestedByUid,
+              migrationId: jobData.migrationId,
+              adapter,
+              concurrency: jobData.concurrency,
+              requireOAuthBinding,
+            });
+          }
+          if (jobData.phase === 'verify') {
+            return driveHandoverService.verifyTransfers({
+              workspaceId: jobData.workspaceId,
+              callerUid: jobData.requestedByUid,
+              migrationId: jobData.migrationId,
+              adapter,
+            });
+          }
+          return driveHandoverService.retryMigration({
+            workspaceId: jobData.workspaceId,
+            callerUid: jobData.requestedByUid,
+            migrationId: jobData.migrationId,
+            adapter,
+            concurrency: jobData.concurrency,
+            requireOAuthBinding,
+          });
+        },
+      })
+    : null;
   const staffDepartureDriveService = postgresExecutor
     ? createStaffDepartureDriveService(postgresExecutor, {
         outboxService: workspaceAuthorityOutboxService ?? undefined,
@@ -2913,6 +2979,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   app.locals.cloudArchiveEngine = cloudArchiveEngine;
   app.locals.stage2DriveSyncEngine = stage2DriveSyncEngine;
   app.locals.workspaceAuthorityOutboxService = workspaceAuthorityOutboxService;
+  app.locals.driveHandoverQueue = driveHandoverQueue;
 
   const isExternalAdminTransferSyncConfigured = Boolean(
     options.syncAdminTransferExternal ||
@@ -3006,12 +3073,40 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           isExternalAdminTransferSyncConfigured &&
           billingStore.transferWorkspaceOwnership
         ) {
+          let authoritativeWorkspaceMeta:
+            | { name?: string; newOwnerEmail?: string; newOwnerName?: string }
+            | undefined;
+          if (postgresExecutor) {
+            const [wsRowRes, newAdminRowRes] = await Promise.all([
+              postgresExecutor.query<{ name: string }>(
+                `SELECT name FROM workspace_records WHERE workspace_id = $1 LIMIT 1`,
+                [workspaceId]
+              ),
+              postgresExecutor.query<{ email: string; display_name: string }>(
+                `SELECT email, display_name FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2 LIMIT 1`,
+                [workspaceId, newAdminUid]
+              ),
+            ]);
+            if (wsRowRes.rows[0] || newAdminRowRes.rows[0]) {
+              authoritativeWorkspaceMeta = {
+                name: wsRowRes.rows[0]?.name ? String(wsRowRes.rows[0].name) : undefined,
+                newOwnerEmail: newAdminRowRes.rows[0]?.email
+                  ? String(newAdminRowRes.rows[0].email)
+                  : undefined,
+                newOwnerName: newAdminRowRes.rows[0]?.display_name
+                  ? String(newAdminRowRes.rows[0].display_name)
+                  : undefined,
+              };
+            }
+          }
           const res = await billingStore.transferWorkspaceOwnership({
             workspaceId,
             callerUid: previousAdminUid,
             callerEmail: '',
             callerName: 'Company Admin',
             newOwnerUid: newAdminUid,
+            reconcileIfMissing: Boolean(authoritativeWorkspaceMeta),
+            authoritativeWorkspaceMeta,
           });
           stepOutcome = normalizeExternalTransferOutcome({
             firestoreSynced: res.firestoreSynced ?? true,
@@ -3185,6 +3280,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   if (workspaceAuthorityOutboxService && shouldStartArchiveScheduler) {
     workspaceAuthorityOutboxService.startBackgroundScheduler();
     void workspaceAuthorityOutboxService.runDueRetriesOnce().catch(() => undefined);
+  }
+  if (driveHandoverQueue && shouldStartArchiveScheduler) {
+    driveHandoverQueue.startWorker();
+    void driveHandoverQueue.recoverPendingMigrations().catch(() => undefined);
   }
   const masterTokenVerifier =
     options.verifyMasterToken ||
@@ -7675,6 +7774,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const conn = connRes.rows[0];
     return Boolean(conn && String(conn.connected_by_user_id) === sourceOwnerUid);
   };
+  buildDriveHandoverAdapterRef = buildDriveHandoverAdapterForMigration;
+  doesConnectionBelongToDepartingRef = doesExistingConnectionBelongToDepartingAdmin;
 
   const authenticateAdminHandoverCaller = async (
     req: express.Request,
@@ -7998,7 +8099,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const { workspaceId, caller } = authCtx;
     const migrationId = String(req.params.migrationId || '').trim();
 
-    const parsed = z.object({}).strict().safeParse(req.body ?? {});
+    const parsed = z
+      .object({
+        async: z.boolean().optional(),
+      })
+      .strict()
+      .safeParse(req.body ?? {});
     if (!parsed.success) {
       res.status(400).json({ error: 'Unexpected fields in Drive handover inventory request.' });
       return;
@@ -8017,6 +8123,25 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       const requireOAuthBinding =
         (migration.driveType !== 'shared_drive' && migration.driveType !== 'unknown') ||
         (migration.driveType === 'shared_drive' && existingBelongsToDeparting);
+
+      if (parsed.data.async && driveHandoverQueue) {
+        const queued = await driveHandoverQueue.enqueuePhase({
+          workspaceId,
+          migrationId,
+          phase: 'inventory',
+          requestedByUid: caller.uid,
+          requireOAuthBinding,
+        });
+        res.status(202).json({
+          ok: true,
+          queued: true,
+          deduplicated: queued.deduplicated,
+          queueMode: queued.mode,
+          jobId: queued.jobId,
+          migration,
+        });
+        return;
+      }
 
       const adapter = buildDriveHandoverAdapterForMigration(migration);
       const updated = await driveHandoverService.runInventory({
@@ -8055,6 +8180,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const parsed = z
       .object({
         concurrency: z.number().int().min(1).max(6).optional(),
+        async: z.boolean().optional(),
       })
       .strict()
       .safeParse(req.body ?? {});
@@ -8076,6 +8202,26 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       const requireOAuthBinding =
         (migration.driveType !== 'shared_drive' && migration.driveType !== 'unknown') ||
         (migration.driveType === 'shared_drive' && existingBelongsToDeparting);
+
+      if (parsed.data.async && driveHandoverQueue) {
+        const queued = await driveHandoverQueue.enqueuePhase({
+          workspaceId,
+          migrationId,
+          phase: 'execute',
+          requestedByUid: caller.uid,
+          concurrency: parsed.data.concurrency,
+          requireOAuthBinding,
+        });
+        res.status(202).json({
+          ok: true,
+          queued: true,
+          deduplicated: queued.deduplicated,
+          queueMode: queued.mode,
+          jobId: queued.jobId,
+          migration,
+        });
+        return;
+      }
 
       const adapter = buildDriveHandoverAdapterForMigration(migration);
       const updated = await driveHandoverService.executeTransfers({
@@ -8112,7 +8258,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const { workspaceId, caller } = authCtx;
     const migrationId = String(req.params.migrationId || '').trim();
 
-    const parsed = z.object({}).strict().safeParse(req.body ?? {});
+    const parsed = z
+      .object({
+        async: z.boolean().optional(),
+      })
+      .strict()
+      .safeParse(req.body ?? {});
     if (!parsed.success) {
       res.status(400).json({ error: 'Unexpected fields in Drive handover verify request.' });
       return;
@@ -8124,6 +8275,23 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         callerUid: caller.uid,
         migrationId,
       });
+      if (parsed.data.async && driveHandoverQueue) {
+        const queued = await driveHandoverQueue.enqueuePhase({
+          workspaceId,
+          migrationId,
+          phase: 'verify',
+          requestedByUid: caller.uid,
+        });
+        res.status(202).json({
+          ok: true,
+          queued: true,
+          deduplicated: queued.deduplicated,
+          queueMode: queued.mode,
+          jobId: queued.jobId,
+          migration,
+        });
+        return;
+      }
       const adapter = buildDriveHandoverAdapterForMigration(migration);
       const updated = await driveHandoverService.verifyTransfers({
         workspaceId,
@@ -8160,6 +8328,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const parsed = z
       .object({
         concurrency: z.number().int().min(1).max(6).optional(),
+        async: z.boolean().optional(),
       })
       .strict()
       .safeParse(req.body ?? {});
@@ -8181,6 +8350,26 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       const requireOAuthBinding =
         (migration.driveType !== 'shared_drive' && migration.driveType !== 'unknown') ||
         (migration.driveType === 'shared_drive' && existingBelongsToDeparting);
+
+      if (parsed.data.async && driveHandoverQueue) {
+        const queued = await driveHandoverQueue.enqueuePhase({
+          workspaceId,
+          migrationId,
+          phase: 'retry',
+          requestedByUid: caller.uid,
+          concurrency: parsed.data.concurrency,
+          requireOAuthBinding,
+        });
+        res.status(202).json({
+          ok: true,
+          queued: true,
+          deduplicated: queued.deduplicated,
+          queueMode: queued.mode,
+          jobId: queued.jobId,
+          migration,
+        });
+        return;
+      }
 
       const adapter = buildDriveHandoverAdapterForMigration(migration);
       const updated = await driveHandoverService.retryMigration({
@@ -15468,6 +15657,36 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           now,
         });
 
+        if (postgresExecutor) {
+          await ensurePgMigrations().catch(() => undefined);
+          await postgresExecutor.transaction(async (tx) => {
+            const pgMemRes = await tx.query<{ role: string; status: string }>(
+              `SELECT role, status FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2 FOR UPDATE`,
+              [workspaceId, memberUid]
+            );
+            if (pgMemRes.rows[0] && String(pgMemRes.rows[0].role) !== 'company_admin' && String(pgMemRes.rows[0].status) !== 'revoked') {
+              await tx.query(
+                `UPDATE workspace_memberships
+                 SET status = 'suspended',
+                     updated_at = NOW()
+                 WHERE workspace_id = $1 AND user_id = $2 AND role <> 'company_admin'`,
+                [workspaceId, memberUid]
+              );
+              await recordOwnershipAuditEvent(tx, {
+                workspaceId,
+                actorUid: auth.teamCaller.uid,
+                operation: 'staff_emergency_suspended_legacy_route',
+                result: 'succeeded',
+                details: {
+                  departingStaffUid: memberUid,
+                  operationId: parsed.data.operationId,
+                  reason: parsed.data.reason.slice(0, 120),
+                },
+              });
+            }
+          });
+        }
+
         const syncedMember = teamHubService.applyAuthoritativeHandoverMemberState(
           workspaceId,
           persistedFs.member,
@@ -15639,6 +15858,93 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           now,
         });
 
+        let pgDepartureOutboxId: string | null = null;
+        if (postgresExecutor) {
+          await ensurePgMigrations().catch(() => undefined);
+          await postgresExecutor.transaction(async (tx) => {
+            const pgMemRes = await tx.query<{ role: string; status: string }>(
+              `SELECT role, status FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2 FOR UPDATE`,
+              [workspaceId, memberUid]
+            );
+            if (pgMemRes.rows[0] && String(pgMemRes.rows[0].role) === 'company_admin') {
+              throw new StaffDepartureError(
+                409,
+                'CANNOT_REVOKE_ACTIVE_ADMIN',
+                'Cannot revoke the active Company Admin without transferring ownership first.'
+              );
+            }
+            if (pgMemRes.rows[0] && String(pgMemRes.rows[0].status) !== 'revoked') {
+              await tx.query(
+                `UPDATE workspace_memberships
+                 SET status = 'revoked',
+                     revoked_at = COALESCE(revoked_at, NOW()),
+                     revoked_by_uid = COALESCE(revoked_by_uid, $3),
+                     updated_at = NOW()
+                 WHERE workspace_id = $1 AND user_id = $2 AND role <> 'company_admin'`,
+                [workspaceId, memberUid, auth.teamCaller.uid]
+              );
+              // Keep departing staff's personal account intact while clearing active company workspace.
+              await tx.query(
+                `UPDATE workspace_accounts
+                 SET active_workspace_id = NULL,
+                     account_type = CASE WHEN account_type = 'company_member' THEN 'personal' ELSE account_type END,
+                     updated_at = NOW()
+                 WHERE uid = $1 AND active_workspace_id = $2`,
+                [memberUid, workspaceId]
+              );
+            }
+            const departureId = `dep_leg_${parsed.data.operationId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)}`;
+            const existingDep = await tx.query<{ id: string }>(
+              `SELECT id FROM workspace_staff_departures WHERE id = $1`,
+              [departureId]
+            );
+            if (existingDep.rows.length === 0) {
+              const outboxRec = await enqueueAuthorityOutboxInTx(tx, {
+                operationType: 'staff_departure_revoke',
+                workspaceId,
+                entityId: departureId,
+                actorUid: auth.teamCaller.uid,
+                targetUid: memberUid,
+                payload: {
+                  departureId,
+                  departingStaffUid: memberUid,
+                  actorUid: auth.teamCaller.uid,
+                  reason: 'legacy_complete_handover',
+                },
+              });
+              pgDepartureOutboxId = outboxRec.id;
+              await tx.query(
+                `INSERT INTO workspace_staff_departures (
+                   id, workspace_id, departing_staff_uid, actor_uid, reason,
+                   seat_released, pg_revoked, firestore_revoked, tokens_revoked,
+                   sync_status, outbox_id
+                 ) VALUES ($1, $2, $3, $4, $5, TRUE, TRUE, TRUE, FALSE, 'sync_pending', $6)
+                 ON CONFLICT (id) DO NOTHING`,
+                [
+                  departureId,
+                  workspaceId,
+                  memberUid,
+                  auth.teamCaller.uid,
+                  'legacy_complete_handover',
+                  outboxRec.id,
+                ]
+              );
+              await recordOwnershipAuditEvent(tx, {
+                workspaceId,
+                actorUid: auth.teamCaller.uid,
+                operation: 'staff_departure_completed_legacy_route',
+                result: 'succeeded',
+                details: {
+                  departingStaffUid: memberUid,
+                  operationId: parsed.data.operationId,
+                  departureId,
+                  outboxId: outboxRec.id,
+                },
+              });
+            }
+          });
+        }
+
         const syncedMember = teamHubService.applyAuthoritativeHandoverMemberState(
           workspaceId,
           persistedFs.member,
@@ -15654,6 +15960,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           await workspaceDriveProvisioner
             .handleStaffDeparture({ workspaceId, departingUserId: memberUid })
             .catch(() => undefined);
+        }
+        if (pgDepartureOutboxId && workspaceAuthorityOutboxService) {
+          void workspaceAuthorityOutboxService.processOutboxItem(pgDepartureOutboxId).catch(() => undefined);
         }
 
         res.json({
@@ -18424,6 +18733,10 @@ async function startServer() {
       | undefined;
     if (authorityOutboxRef) {
       authorityOutboxRef.stopBackgroundScheduler();
+    }
+    const driveHandoverQueueRef = app.locals.driveHandoverQueue as DriveHandoverQueue | null | undefined;
+    if (driveHandoverQueueRef) {
+      await driveHandoverQueueRef.close().catch(() => undefined);
     }
     const sseBrokerRef = app.locals.syncSseBroker as SyncSseBroker | null | undefined;
     if (sseBrokerRef) {

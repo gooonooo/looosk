@@ -23,14 +23,17 @@ describe('Phase 3: Company Admin 2-step transfer & single-admin invariant', () =
   });
 
   beforeEach(async () => {
-    await executor.query('DELETE FROM workspace_ownership_audit_events');
-    await executor.query('DELETE FROM workspace_admin_transfers');
-    await executor.query('DELETE FROM workspace_invite_redemptions');
-    await executor.query('DELETE FROM workspace_invite_codes');
-    await executor.query('DELETE FROM workspace_processed_payments');
-    await executor.query('DELETE FROM workspace_memberships');
-    await executor.query('DELETE FROM workspace_records');
-    await executor.query('DELETE FROM workspace_accounts');
+    await executor.transaction(async (tx) => {
+      await tx.query('DELETE FROM workspace_ownership_audit_events');
+      await tx.query('DELETE FROM workspace_authority_outbox');
+      await tx.query('DELETE FROM workspace_admin_transfers');
+      await tx.query('DELETE FROM workspace_invite_redemptions');
+      await tx.query('DELETE FROM workspace_invite_codes');
+      await tx.query('DELETE FROM workspace_processed_payments');
+      await tx.query('DELETE FROM workspace_memberships');
+      await tx.query('DELETE FROM workspace_records');
+      await tx.query('DELETE FROM workspace_accounts');
+    });
 
     const lifecycle = createWorkspaceLifecycleService(executor);
     const inviteSvc = createWorkspaceInviteService(executor);

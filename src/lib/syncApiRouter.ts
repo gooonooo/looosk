@@ -7,7 +7,13 @@ import {
   CustomRolePermissionError,
   type EffectiveCustomRolePermissions,
 } from './customRoleEnforcement.ts';
-import { canReopenDeal, isClosedDealStatus } from './dealLockSecurity.ts';
+import {
+  canReopenDeal,
+  hasDealBusinessMutation,
+  hasNonStageMutationOnReopen,
+  isClosedDealStatus,
+} from './dealLockSecurity.ts';
+import type { Deal } from '../types/crm';
 import type { CloudArchiveEngine } from './cloudArchiveEngine.ts';
 import type { Stage2DriveSyncEngine, WorkspaceHydrationResult } from './stage2DriveSyncEngine.ts';
 import {
@@ -515,27 +521,81 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
       });
     }
 
-    // Closed Deal Lock enforcement if modifying or hard-deleting an untrashed closed deal in PostgreSQL
+    // Closed Deal Lock enforcement matching canonical rules in dealLockSecurity.ts:
+    // Closed Won/Lost deals cannot have protected business fields mutated or be deleted
+    // (even by their owner or Company Admin) without first explicitly reopening them.
     if (
       op.module === 'deals' &&
       (op.opType === 'update' || (op.opType === 'delete' && !activeExisting?.data.deletedAt)) &&
       activeExisting
     ) {
-      const prevStatus = String(activeExisting.data.status || '');
-      const nextStatus = op.opType === 'delete' ? prevStatus : String(op.payload.status || prevStatus);
-      if (
-        isClosedDealStatus(prevStatus) &&
-        isClosedDealStatus(nextStatus) &&
-        !canReopenDeal({ uid: auth.caller.uid, isCompanyAdmin: isAdmin }, {
-          ownerId: String(activeExisting.data.ownerId || ''),
-          status: prevStatus as 'Open' | 'Won' | 'Lost',
-        })
-      ) {
-        return {
-          status: 403,
-          code: 'DEAL_LOCKED',
-          error: 'Closed deal is locked. Only the deal owner or Company Admin may reopen it.',
-        };
+      const existingDeal = activeExisting.data as unknown as Deal;
+      const prevStatus = String(existingDeal.status || '');
+      if (isClosedDealStatus(prevStatus)) {
+        const isAuthorizedReopener = canReopenDeal(
+          { uid: auth.caller.uid, isCompanyAdmin: isAdmin },
+          {
+            ownerId: String(existingDeal.ownerId || ''),
+            status: prevStatus as 'Open' | 'Won' | 'Lost',
+          }
+        );
+        if (op.opType === 'delete') {
+          if (!isAuthorizedReopener) {
+            return {
+              status: 403,
+              code: 'FORBIDDEN',
+              error: 'Closed deal is locked. You do not have permission to delete it.',
+            };
+          }
+          return {
+            status: 409,
+            code: 'DEAL_LOCKED',
+            error: 'Closed deal is locked. Reopen it before deleting.',
+          };
+        }
+
+        const mergedDeal = {
+          ...existingDeal,
+          ...op.payload,
+        } as unknown as Deal;
+        const nextStatus = String(mergedDeal.status || prevStatus);
+
+        // Explicit reopen transition: Closed -> Open
+        if (!isClosedDealStatus(nextStatus) && nextStatus === 'Open') {
+          if (!isAuthorizedReopener) {
+            return {
+              status: 403,
+              code: 'DEAL_LOCKED',
+              error: 'Closed deal is locked. Only the deal owner or Company Admin may reopen it.',
+            };
+          }
+          if (hasNonStageMutationOnReopen(existingDeal, mergedDeal)) {
+            return {
+              status: 409,
+              code: 'DEAL_LOCKED',
+              error:
+                'Reopen the deal first before editing its value, title, owner, or relationships.',
+            };
+          }
+        } else if (hasDealBusinessMutation(existingDeal, mergedDeal)) {
+          // Deal remains closed (or transitions Won <-> Lost) while changing protected fields
+          if (
+            !isAdmin &&
+            (existingDeal.ownerId !== auth.caller.uid ||
+              mergedDeal.ownerId !== existingDeal.ownerId)
+          ) {
+            return {
+              status: 403,
+              code: 'DEAL_LOCKED',
+              error: 'Closed deal is locked. You do not have permission to modify a closed deal.',
+            };
+          }
+          return {
+            status: 409,
+            code: 'DEAL_LOCKED',
+            error: 'Closed deal is locked. Reopen it before editing, moving, or deleting.',
+          };
+        }
       }
     }
 

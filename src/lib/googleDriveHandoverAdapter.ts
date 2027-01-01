@@ -329,12 +329,15 @@ export function createGoogleDriveHandoverAdapter(
   ): Promise<Response> => {
     const includeAuth = opts.includeAuth !== false;
     let refreshedAfter401 = false;
+    let forceTokenRefreshNext = false;
     let attempt = 0;
 
     while (true) {
       let tokenHeader: Record<string, string> = {};
       if (includeAuth) {
-        const tok = await getAccessToken(role, refreshedAfter401);
+        const shouldForce = forceTokenRefreshNext;
+        forceTokenRefreshNext = false;
+        const tok = await getAccessToken(role, shouldForce);
         tokenHeader = { Authorization: `Bearer ${tok.accessToken}` };
       }
 
@@ -367,6 +370,7 @@ export function createGoogleDriveHandoverAdapter(
 
       if (resp.status === 401 && includeAuth && !refreshedAfter401) {
         refreshedAfter401 = true;
+        forceTokenRefreshNext = true;
         await resp.body?.cancel?.().catch(() => undefined);
         continue;
       }
@@ -994,212 +998,503 @@ export function createGoogleDriveHandoverAdapter(
       }
 
       // 3. Binary / Parquet / Attachment files: chunked resumable streaming upload with checkpoint recovery
-      let sessionUri = item.resumableSessionUri || null;
-      let resumeOffset = 0;
+      const findExistingDestinationByAppProps = async (): Promise<DriveFileApiRecord | null> => {
+        try {
+          const safeMigId = options.migrationId.replace(/'/g, "\\'");
+          const safeSrcId = item.sourceDriveId.replace(/'/g, "\\'");
+          const q = `trashed = false and appProperties has { key='veyloHandoverMigrationId' and value='${safeMigId}' } and appProperties has { key='veyloHandoverSourceId' and value='${safeSrcId}' }`;
+          const searchResp = await driveFetch(
+            'destination',
+            `https://www.googleapis.com/drive/v3/files?supportsAllDrives=true&includeItemsFromAllDrives=true&pageSize=2&q=${encodeURIComponent(q)}&fields=${encodeURIComponent('files(id,name,mimeType,size,parents,md5Checksum,sha256Checksum)')}`,
+            { method: 'GET' },
+            { allowStatuses: [400, 404] }
+          );
+          if (!searchResp.ok) return null;
+          const body = (await searchResp.json().catch(() => ({}))) as { files?: DriveFileApiRecord[] };
+          const found = body.files?.[0];
+          if (!found?.id) return null;
+          const foundSize = found.size !== undefined ? Number(found.size) : null;
+          if (item.sizeBytes > 0 && foundSize !== null && foundSize !== item.sizeBytes) {
+            return null;
+          }
+          return found;
+        } catch {
+          return null;
+        }
+      };
 
-      if (sessionUri) {
-        const probeResp = await fetchImpl(sessionUri, {
-          method: 'PUT',
-          headers: {
-            'Content-Range': `bytes */${item.sizeBytes > 0 ? item.sizeBytes : '*'}`,
-            'Content-Length': '0',
+      const computeSourceFileSha256 = async (): Promise<string | null> => {
+        try {
+          const resp = await driveFetch(
+            'source',
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(item.sourceDriveId)}?alt=media&supportsAllDrives=true`,
+            { method: 'GET' }
+          );
+          const hasher = crypto.createHash('sha256');
+          if (resp.body) {
+            const reader = resp.body.getReader();
+            while (true) {
+              const { done, value } = await reader.read();
+              if (value && value.byteLength > 0) {
+                hasher.update(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+              }
+              if (done) break;
+            }
+          } else {
+            hasher.update(Buffer.from(await resp.arrayBuffer()));
+          }
+          return hasher.digest('hex');
+        } catch {
+          return null;
+        }
+      };
+
+      const probeResumableSession = async (
+        uri: string
+      ): Promise<
+        | { kind: 'complete'; meta: DriveFileApiRecord }
+        | { kind: 'incomplete'; nextOffset: number }
+        | { kind: 'expired' }
+        | { kind: 'range_not_satisfiable' }
+      > => {
+        const probeResp = await driveFetch(
+          'destination',
+          uri,
+          {
+            method: 'PUT',
+            headers: {
+              'Content-Range': `bytes */${item.sizeBytes > 0 ? item.sizeBytes : '*'}`,
+              'Content-Length': '0',
+            },
           },
-        });
+          { includeAuth: false, allowStatuses: [308, 401, 404, 410, 416] }
+        );
+        if (probeResp.status === 401) {
+          // Retry once with fresh destination OAuth token in case session enforces auth
+          const authedProbe = await driveFetch(
+            'destination',
+            uri,
+            {
+              method: 'PUT',
+              headers: {
+                'Content-Range': `bytes */${item.sizeBytes > 0 ? item.sizeBytes : '*'}`,
+                'Content-Length': '0',
+              },
+            },
+            { includeAuth: true, allowStatuses: [308, 404, 410, 416] }
+          );
+          if (authedProbe.status === 200 || authedProbe.status === 201) {
+            const doneMeta = (await authedProbe.json().catch(() => ({}))) as DriveFileApiRecord;
+            if (doneMeta.id) return { kind: 'complete', meta: doneMeta };
+          }
+          if (authedProbe.status === 308) {
+            const endByte = parseUploadedRangeEnd(authedProbe.headers.get('Range'));
+            return { kind: 'incomplete', nextOffset: endByte !== null ? endByte + 1 : 0 };
+          }
+          if (authedProbe.status === 416) return { kind: 'range_not_satisfiable' };
+          return { kind: 'expired' };
+        }
         if (probeResp.status === 200 || probeResp.status === 201) {
           const doneMeta = (await probeResp.json().catch(() => ({}))) as DriveFileApiRecord;
           if (doneMeta.id) {
-            return {
-              destinationDriveId: doneMeta.id,
-              destinationSha256: doneMeta.sha256Checksum ?? item.destinationSha256 ?? null,
-            };
+            return { kind: 'complete', meta: doneMeta };
           }
-        } else if (probeResp.status === 308) {
-          const endByte = parseUploadedRangeEnd(probeResp.headers.get('Range'));
-          resumeOffset = endByte !== null ? endByte + 1 : 0;
-        } else {
-          // 404 / 410 expired or invalid session -> create a new resumable upload URI
-          sessionUri = null;
-          resumeOffset = 0;
+          return { kind: 'expired' };
         }
-      }
+        if (probeResp.status === 308) {
+          const endByte = parseUploadedRangeEnd(probeResp.headers.get('Range'));
+          return { kind: 'incomplete', nextOffset: endByte !== null ? endByte + 1 : 0 };
+        }
+        if (probeResp.status === 416) {
+          return { kind: 'range_not_satisfiable' };
+        }
+        return { kind: 'expired' };
+      };
 
-      if (!sessionUri) {
-        const initBody: Record<string, unknown> = {
-          name: targetName,
-          mimeType: item.mimeType || 'application/octet-stream',
-          ...(destinationParentId ? { parents: [destinationParentId] } : {}),
-          appProperties: {
-            veyloWorkspaceId: options.workspaceId,
-            veyloHandoverSourceId: item.sourceDriveId,
-            veyloHandoverMigrationId: options.migrationId,
-          },
-        };
-        const initResp = await driveFetch(
-          'destination',
-          `https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=${encodeURIComponent('id,name,mimeType,size,parents,md5Checksum,sha256Checksum')}`,
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json; charset=UTF-8',
-              'X-Upload-Content-Type': item.mimeType || 'application/octet-stream',
-              ...(item.sizeBytes > 0 ? { 'X-Upload-Content-Length': String(item.sizeBytes) } : {}),
-            },
-            body: JSON.stringify(initBody),
-          }
-        );
-        sessionUri = initResp.headers.get('Location');
-        if (!sessionUri) {
-          const directJson = (await initResp.json().catch(() => ({}))) as DriveFileApiRecord;
-          if (directJson.id) {
-            return {
-              destinationDriveId: directJson.id,
-              destinationSha256: directJson.sha256Checksum ?? null,
-            };
-          }
-          throw new GoogleDriveAdapterHttpError(502, 'Google Drive resumable initiation did not return a Location URI.');
+      const clearExpiredSession = async () => {
+        await options.onResumableSessionUpdated?.({
+          migrationId: options.migrationId,
+          sourceDriveId: item.sourceDriveId,
+          resumableSessionUri: null,
+          bytesTransferred: 0,
+        });
+      };
+
+      const finalizeCompletedUpload = async (
+        meta: DriveFileApiRecord,
+        transferredBytes: number,
+        computedSha: string | null
+      ) => {
+        let resolvedSourceSha = item.sourceSha256 ?? computedSha ?? null;
+        if (!resolvedSourceSha && item.sizeBytes > 0) {
+          resolvedSourceSha = await computeSourceFileSha256();
         }
         await options.onResumableSessionUpdated?.({
           migrationId: options.migrationId,
           sourceDriveId: item.sourceDriveId,
-          resumableSessionUri: sessionUri,
-          bytesTransferred: resumeOffset,
+          resumableSessionUri: null,
+          bytesTransferred: transferredBytes,
+          sourceSha256: resolvedSourceSha,
         });
-      }
-
-      const srcHeaders: Record<string, string> = {};
-      if (resumeOffset > 0) {
-        srcHeaders.Range = `bytes=${resumeOffset}-`;
-      }
-      const srcResp = await driveFetch(
-        'source',
-        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(item.sourceDriveId)}?alt=media&supportsAllDrives=true`,
-        { method: 'GET', headers: srcHeaders }
-      );
-
-      // Zero-byte files finalize immediately with Content-Range: bytes */0
-      if (item.sizeBytes === 0 && !srcResp.body) {
-        const emptyPut = await driveFetch(
-          'destination',
-          sessionUri,
-          {
-            method: 'PUT',
-            headers: { 'Content-Range': 'bytes */0', 'Content-Length': '0' },
-          },
-          { includeAuth: false }
-        );
-        const done = (await emptyPut.json()) as DriveFileApiRecord;
         return {
-          destinationDriveId: done.id,
-          destinationSha256: done.sha256Checksum ?? crypto.createHash('sha256').digest('hex'),
+          destinationDriveId: meta.id,
+          destinationSha256: meta.sha256Checksum ?? item.destinationSha256 ?? computedSha ?? null,
+          sourceSha256: resolvedSourceSha,
         };
-      }
+      };
 
-      const shaHasher = resumeOffset === 0 ? crypto.createHash('sha256') : null;
-      const declaredTotalSize =
-        item.sizeBytes > 0
-          ? item.sizeBytes
-          : Number(srcResp.headers.get('Content-Length') || 0) + resumeOffset;
+      let sessionUri = item.resumableSessionUri || null;
+      let resumeOffset = 0;
+      let restartCount = 0;
+      const MAX_SESSION_RESTARTS = 2;
 
-      let sentOffset = resumeOffset;
-      let finalMeta: DriveFileApiRecord | null = null;
-      let pendingBuf: Buffer = Buffer.alloc(0);
+      while (true) {
+        if (sessionUri) {
+          const probe = await probeResumableSession(sessionUri);
+          if (probe.kind === 'complete') {
+            return finalizeCompletedUpload(probe.meta, item.sizeBytes, null);
+          }
+          if (probe.kind === 'incomplete') {
+            resumeOffset = probe.nextOffset;
+            // Guard against HTTP 416 on source download when offset already reached/exceeded file size
+            if (item.sizeBytes > 0 && resumeOffset >= item.sizeBytes) {
+              const existing = await findExistingDestinationByAppProps();
+              if (existing?.id) {
+                return finalizeCompletedUpload(existing, item.sizeBytes, null);
+              }
+              // Session claims all bytes uploaded without committing metadata; finalize with bytes */total
+              const finalAttempt = await driveFetch(
+                'destination',
+                sessionUri,
+                {
+                  method: 'PUT',
+                  headers: {
+                    'Content-Range': `bytes */${item.sizeBytes}`,
+                    'Content-Length': '0',
+                  },
+                },
+                { includeAuth: false, allowStatuses: [308, 404, 410, 416] }
+              );
+              if (finalAttempt.status === 200 || finalAttempt.status === 201) {
+                const doneMeta = (await finalAttempt.json().catch(() => ({}))) as DriveFileApiRecord;
+                if (doneMeta.id) {
+                  return finalizeCompletedUpload(doneMeta, item.sizeBytes, null);
+                }
+              }
+              // Still not finalized — clear stale session and restart cleanly (bounded)
+              sessionUri = null;
+              resumeOffset = 0;
+              await clearExpiredSession();
+              if (restartCount >= MAX_SESSION_RESTARTS) {
+                throw new GoogleDriveAdapterHttpError(
+                  416,
+                  `Resumable upload offset (${item.sizeBytes}) exceeded file size without completion after ${MAX_SESSION_RESTARTS} recovery attempts.`
+                );
+              }
+              restartCount += 1;
+              continue;
+            }
+          } else {
+            // 404 / 410 expired session or 416 range_not_satisfiable:
+            // Check appProperties first so we never create a duplicate destination file.
+            const existing = await findExistingDestinationByAppProps();
+            if (existing?.id) {
+              return finalizeCompletedUpload(existing, item.sizeBytes, null);
+            }
+            sessionUri = null;
+            resumeOffset = 0;
+            await clearExpiredSession();
+            if (probe.kind === 'range_not_satisfiable' && restartCount >= MAX_SESSION_RESTARTS) {
+              throw new GoogleDriveAdapterHttpError(
+                416,
+                `Google Drive returned HTTP 416 for resumable session recovery after ${MAX_SESSION_RESTARTS} attempts.`
+              );
+            }
+          }
+        }
 
-      const uploadChunk = async (
-        chunk: Buffer,
-        start: number,
-        isFinalUnknownTotal: boolean
-      ): Promise<DriveFileApiRecord | null> => {
-        const end = start + chunk.length - 1;
-        const totalStr =
-          declaredTotalSize > 0
-            ? String(declaredTotalSize)
-            : isFinalUnknownTotal
-              ? String(start + chunk.length)
-              : '*';
-        const contentRange =
-          chunk.length === 0 ? `bytes */${totalStr}` : `bytes ${start}-${end}/${totalStr}`;
-
-        const putResp = await driveFetch(
-          'destination',
-          sessionUri!,
-          {
-            method: 'PUT',
-            headers: {
-              'Content-Type': item.mimeType || 'application/octet-stream',
-              'Content-Length': String(chunk.length),
-              'Content-Range': contentRange,
+        if (!sessionUri) {
+          // Before initiating a brand-new resumable session on a retry/recovery, check for existing destination copy
+          if (restartCount > 0 || item.attempts > 0) {
+            const existing = await findExistingDestinationByAppProps();
+            if (existing?.id) {
+              return finalizeCompletedUpload(existing, item.sizeBytes, null);
+            }
+          }
+          const initBody: Record<string, unknown> = {
+            name: targetName,
+            mimeType: item.mimeType || 'application/octet-stream',
+            ...(destinationParentId ? { parents: [destinationParentId] } : {}),
+            appProperties: {
+              veyloWorkspaceId: options.workspaceId,
+              veyloHandoverSourceId: item.sourceDriveId,
+              veyloHandoverMigrationId: options.migrationId,
             },
-            body: new Uint8Array(chunk),
-          },
-          { includeAuth: false, allowStatuses: [308] }
-        );
-
-        if (putResp.status === 308) {
-          const ackEnd = parseUploadedRangeEnd(putResp.headers.get('Range'));
-          const nextOffset = ackEnd !== null ? ackEnd + 1 : end + 1;
+          };
+          const initResp = await driveFetch(
+            'destination',
+            `https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=${encodeURIComponent('id,name,mimeType,size,parents,md5Checksum,sha256Checksum')}`,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json; charset=UTF-8',
+                'X-Upload-Content-Type': item.mimeType || 'application/octet-stream',
+                ...(item.sizeBytes > 0 ? { 'X-Upload-Content-Length': String(item.sizeBytes) } : {}),
+              },
+              body: JSON.stringify(initBody),
+            }
+          );
+          sessionUri = initResp.headers.get('Location');
+          if (!sessionUri) {
+            const directJson = (await initResp.json().catch(() => ({}))) as DriveFileApiRecord;
+            if (directJson.id) {
+              return finalizeCompletedUpload(directJson, item.sizeBytes, null);
+            }
+            throw new GoogleDriveAdapterHttpError(502, 'Google Drive resumable initiation did not return a Location URI.');
+          }
           await options.onResumableSessionUpdated?.({
             migrationId: options.migrationId,
             sourceDriveId: item.sourceDriveId,
             resumableSessionUri: sessionUri,
-            bytesTransferred: nextOffset,
+            bytesTransferred: resumeOffset,
           });
-          return null;
         }
-        const meta = (await putResp.json().catch(() => ({}))) as DriveFileApiRecord;
-        return meta;
-      };
 
-      if (srcResp.body) {
-        const reader = srcResp.body.getReader();
-        while (true) {
-          const { done, value } = await reader.read();
-          if (value && value.byteLength > 0) {
-            const part = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-            shaHasher?.update(part);
-            pendingBuf = pendingBuf.length === 0 ? part : Buffer.concat([pendingBuf, part]);
+        // Guard again before sending Range header to source Drive
+        const useRange = resumeOffset > 0 && (item.sizeBytes === 0 || resumeOffset < item.sizeBytes);
+        const srcHeaders: Record<string, string> = {};
+        if (useRange) {
+          srcHeaders.Range = `bytes=${resumeOffset}-`;
+        }
+        const srcResp = await driveFetch(
+          'source',
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(item.sourceDriveId)}?alt=media&supportsAllDrives=true`,
+          { method: 'GET', headers: srcHeaders },
+          { allowStatuses: [416] }
+        );
+
+        if (srcResp.status === 416) {
+          // Source says resumeOffset is at/past EOF: check if destination is already complete before restarting
+          const postProbe = await probeResumableSession(sessionUri);
+          if (postProbe.kind === 'complete') {
+            return finalizeCompletedUpload(postProbe.meta, item.sizeBytes, null);
           }
-          while (pendingBuf.length >= chunkSizeBytes) {
-            const slice = pendingBuf.subarray(0, chunkSizeBytes);
-            pendingBuf = pendingBuf.subarray(chunkSizeBytes);
-            const maybeDone = await uploadChunk(slice, sentOffset, false);
-            sentOffset += slice.length;
-            if (maybeDone?.id) finalMeta = maybeDone;
+          const existing = await findExistingDestinationByAppProps();
+          if (existing?.id) {
+            return finalizeCompletedUpload(existing, item.sizeBytes, null);
           }
-          if (done) {
-            if (pendingBuf.length > 0 || sentOffset === 0) {
-              const maybeDone = await uploadChunk(pendingBuf, sentOffset, true);
-              sentOffset += pendingBuf.length;
-              pendingBuf = Buffer.alloc(0);
-              if (maybeDone?.id) finalMeta = maybeDone;
+          if (restartCount >= MAX_SESSION_RESTARTS) {
+            throw new GoogleDriveAdapterHttpError(
+              416,
+              `Source Drive returned HTTP 416 for Range bytes=${resumeOffset}- and destination upload is incomplete.`
+            );
+          }
+          restartCount += 1;
+          sessionUri = null;
+          resumeOffset = 0;
+          await clearExpiredSession();
+          continue;
+        }
+
+        // If we asked for a Range (resumeOffset > 0) and source ignored it returning 200 OK instead of 206,
+        // never splice full bytes onto a non-zero destination offset (would corrupt/duplicate bytes).
+        if (useRange && srcResp.status === 200) {
+          await srcResp.body?.cancel?.().catch(() => undefined);
+          if (restartCount >= MAX_SESSION_RESTARTS) {
+            throw new GoogleDriveAdapterHttpError(
+              416,
+              'Source Drive ignored Range header during resumable transfer; refusing to append duplicate bytes.'
+            );
+          }
+          restartCount += 1;
+          sessionUri = null;
+          resumeOffset = 0;
+          await clearExpiredSession();
+          continue;
+        }
+
+        // Zero-byte files finalize immediately with Content-Range: bytes */0
+        if (item.sizeBytes === 0 && !srcResp.body) {
+          const emptyPut = await driveFetch(
+            'destination',
+            sessionUri,
+            {
+              method: 'PUT',
+              headers: { 'Content-Range': 'bytes */0', 'Content-Length': '0' },
+            },
+            { includeAuth: false }
+          );
+          const done = (await emptyPut.json()) as DriveFileApiRecord;
+          return finalizeCompletedUpload(
+            done,
+            0,
+            done.sha256Checksum ?? crypto.createHash('sha256').digest('hex')
+          );
+        }
+
+        const shaHasher = resumeOffset === 0 ? crypto.createHash('sha256') : null;
+        const declaredTotalSize =
+          item.sizeBytes > 0
+            ? item.sizeBytes
+            : Number(srcResp.headers.get('Content-Length') || 0) + resumeOffset;
+
+        let sentOffset = resumeOffset;
+        let finalMeta: DriveFileApiRecord | null = null;
+        let pendingBuf: Buffer = Buffer.alloc(0);
+        let needsSessionRestart = false;
+
+        const uploadChunk = async (
+          chunk: Buffer,
+          start: number,
+          isFinalUnknownTotal: boolean
+        ): Promise<DriveFileApiRecord | null> => {
+          const end = start + chunk.length - 1;
+          const totalStr =
+            declaredTotalSize > 0
+              ? String(declaredTotalSize)
+              : isFinalUnknownTotal
+                ? String(start + chunk.length)
+                : '*';
+          const contentRange =
+            chunk.length === 0 ? `bytes */${totalStr}` : `bytes ${start}-${end}/${totalStr}`;
+
+          let putResp = await driveFetch(
+            'destination',
+            sessionUri!,
+            {
+              method: 'PUT',
+              headers: {
+                'Content-Type': item.mimeType || 'application/octet-stream',
+                'Content-Length': String(chunk.length),
+                'Content-Range': contentRange,
+              },
+              body: new Uint8Array(chunk),
+            },
+            { includeAuth: false, allowStatuses: [308, 401, 404, 410, 416] }
+          );
+
+          if (putResp.status === 401) {
+            putResp = await driveFetch(
+              'destination',
+              sessionUri!,
+              {
+                method: 'PUT',
+                headers: {
+                  'Content-Type': item.mimeType || 'application/octet-stream',
+                  'Content-Length': String(chunk.length),
+                  'Content-Range': contentRange,
+                },
+                body: new Uint8Array(chunk),
+              },
+              { includeAuth: true, allowStatuses: [308, 404, 410, 416] }
+            );
+          }
+
+          if (putResp.status === 404 || putResp.status === 410 || putResp.status === 416) {
+            await putResp.body?.cancel?.().catch(() => undefined);
+            if (putResp.status === 416) {
+              const recovered = await probeResumableSession(sessionUri!);
+              if (recovered.kind === 'complete') {
+                return recovered.meta;
+              }
             }
-            break;
+            const existing = await findExistingDestinationByAppProps();
+            if (existing?.id) {
+              return existing;
+            }
+            if (restartCount >= MAX_SESSION_RESTARTS) {
+              throw new GoogleDriveAdapterHttpError(
+                putResp.status,
+                `Google Drive resumable upload failed with HTTP ${putResp.status} after ${MAX_SESSION_RESTARTS} session recovery attempts.`
+              );
+            }
+            needsSessionRestart = true;
+            return null;
+          }
+
+          if (putResp.status === 308) {
+            const ackEnd = parseUploadedRangeEnd(putResp.headers.get('Range'));
+            const nextOffset = ackEnd !== null ? ackEnd + 1 : end + 1;
+            await options.onResumableSessionUpdated?.({
+              migrationId: options.migrationId,
+              sourceDriveId: item.sourceDriveId,
+              resumableSessionUri: sessionUri,
+              bytesTransferred: nextOffset,
+            });
+            return null;
+          }
+          const meta = (await putResp.json().catch(() => ({}))) as DriveFileApiRecord;
+          return meta;
+        };
+
+        if (srcResp.body) {
+          const reader = srcResp.body.getReader();
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (value && value.byteLength > 0) {
+                const part = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+                shaHasher?.update(part);
+                pendingBuf = pendingBuf.length === 0 ? part : Buffer.concat([pendingBuf, part]);
+              }
+              while (pendingBuf.length >= chunkSizeBytes) {
+                const slice = pendingBuf.subarray(0, chunkSizeBytes);
+                pendingBuf = pendingBuf.subarray(chunkSizeBytes);
+                const maybeDone = await uploadChunk(slice, sentOffset, false);
+                if (needsSessionRestart) break;
+                sentOffset += slice.length;
+                if (maybeDone?.id) finalMeta = maybeDone;
+              }
+              if (needsSessionRestart) break;
+              if (done) {
+                if (pendingBuf.length > 0 || sentOffset === 0) {
+                  const maybeDone = await uploadChunk(pendingBuf, sentOffset, true);
+                  if (!needsSessionRestart) {
+                    sentOffset += pendingBuf.length;
+                    pendingBuf = Buffer.alloc(0);
+                    if (maybeDone?.id) finalMeta = maybeDone;
+                  }
+                }
+                break;
+              }
+            }
+          } finally {
+            if (needsSessionRestart) {
+              await reader.cancel().catch(() => undefined);
+            }
+          }
+        } else {
+          const fullBuf = Buffer.from(await srcResp.arrayBuffer());
+          shaHasher?.update(fullBuf);
+          finalMeta = await uploadChunk(fullBuf, sentOffset, true);
+          if (!needsSessionRestart) {
+            sentOffset += fullBuf.length;
           }
         }
-      } else {
-        const fullBuf = Buffer.from(await srcResp.arrayBuffer());
-        shaHasher?.update(fullBuf);
-        finalMeta = await uploadChunk(fullBuf, sentOffset, true);
-        sentOffset += fullBuf.length;
+
+        if (needsSessionRestart) {
+          restartCount += 1;
+          sessionUri = null;
+          resumeOffset = 0;
+          await clearExpiredSession();
+          continue;
+        }
+
+        if (!finalMeta?.id && sessionUri) {
+          // One final probe in case the server committed the object before dropping the response body
+          const finalProbe = await probeResumableSession(sessionUri);
+          if (finalProbe.kind === 'complete') {
+            finalMeta = finalProbe.meta;
+          }
+        }
+
+        if (!finalMeta?.id) {
+          throw new GoogleDriveAdapterHttpError(502, 'Resumable upload finished without destination file ID.');
+        }
+
+        const computedSha = shaHasher ? shaHasher.digest('hex') : null;
+        return finalizeCompletedUpload(finalMeta, sentOffset, computedSha);
       }
-
-      if (!finalMeta?.id) {
-        throw new GoogleDriveAdapterHttpError(502, 'Resumable upload finished without destination file ID.');
-      }
-
-      const computedSha = shaHasher ? shaHasher.digest('hex') : null;
-      await options.onResumableSessionUpdated?.({
-        migrationId: options.migrationId,
-        sourceDriveId: item.sourceDriveId,
-        resumableSessionUri: null,
-        bytesTransferred: sentOffset,
-        sourceSha256: item.sourceSha256 ?? computedSha,
-      });
-
-      return {
-        destinationDriveId: finalMeta.id,
-        destinationSha256: finalMeta.sha256Checksum ?? computedSha,
-        sourceSha256: item.sourceSha256 ?? computedSha,
-      };
     },
 
     async verifyItemIntegrity({ item }) {
@@ -1254,15 +1549,14 @@ export function createGoogleDriveHandoverAdapter(
         };
       }
 
-      if (
-        item.sourceSha256 &&
-        destMeta.sha256Checksum &&
-        item.sourceSha256.toLowerCase() !== destMeta.sha256Checksum.toLowerCase()
-      ) {
-        return {
-          ok: false,
-          reason: `SHA-256 mismatch on ${destId}: expected ${item.sourceSha256}, got ${destMeta.sha256Checksum}.`,
-        };
+      let expectedSha256 = item.sourceSha256 ? item.sourceSha256.toLowerCase() : null;
+      if (expectedSha256 && destMeta.sha256Checksum) {
+        if (expectedSha256 !== destMeta.sha256Checksum.toLowerCase()) {
+          return {
+            ok: false,
+            reason: `SHA-256 mismatch on ${destId}: expected ${expectedSha256}, got ${destMeta.sha256Checksum}.`,
+          };
+        }
       }
 
       if (
@@ -1276,6 +1570,49 @@ export function createGoogleDriveHandoverAdapter(
         };
       }
 
+      // Never treat missing checksum verification as success for non-empty binary files.
+      if (!expectedSha256 && item.sizeBytes > 0 && !(item.md5Checksum && destMeta.md5Checksum)) {
+        try {
+          const srcResp = await driveFetch(
+            'source',
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(item.sourceDriveId)}?alt=media&supportsAllDrives=true`,
+            { method: 'GET' }
+          );
+          const srcHash = crypto.createHash('sha256');
+          if (srcResp.body) {
+            const reader = srcResp.body.getReader();
+            while (true) {
+              const { done, value } = await reader.read();
+              if (value && value.byteLength > 0) {
+                srcHash.update(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+              }
+              if (done) break;
+            }
+          } else {
+            srcHash.update(Buffer.from(await srcResp.arrayBuffer()));
+          }
+          expectedSha256 = srcHash.digest('hex');
+          await options.onResumableSessionUpdated?.({
+            migrationId: options.migrationId,
+            sourceDriveId: item.sourceDriveId,
+            resumableSessionUri: null,
+            bytesTransferred: item.sizeBytes,
+            sourceSha256: expectedSha256,
+          });
+          if (destMeta.sha256Checksum && expectedSha256 !== destMeta.sha256Checksum.toLowerCase()) {
+            return {
+              ok: false,
+              reason: `SHA-256 mismatch on ${destId}: expected ${expectedSha256}, got ${destMeta.sha256Checksum}.`,
+            };
+          }
+        } catch {
+          return {
+            ok: false,
+            reason: `Missing SHA-256/MD5 checksum verification on ${destId}; refusing to mark unverified binary file as verified.`,
+          };
+        }
+      }
+
       const isParquet =
         item.sourceName.toLowerCase().endsWith('.parquet') ||
         item.mimeType === 'application/vnd.apache.parquet';
@@ -1283,7 +1620,7 @@ export function createGoogleDriveHandoverAdapter(
       // Stream destination content when SHA-256 needs independent verification or when verifying Parquet/ZSTD
       const needsStreamRead =
         isParquet ||
-        (Boolean(item.sourceSha256) && !destMeta.sha256Checksum);
+        (Boolean(expectedSha256) && !destMeta.sha256Checksum);
 
       if (needsStreamRead) {
         if (isParquet && item.sizeBytes > PARQUET_VERIFY_MAX_BYTES) {
@@ -1329,10 +1666,10 @@ export function createGoogleDriveHandoverAdapter(
         }
 
         const actualSha256 = destHash.digest('hex');
-        if (item.sourceSha256 && actualSha256 !== item.sourceSha256.toLowerCase()) {
+        if (expectedSha256 && actualSha256 !== expectedSha256) {
           return {
             ok: false,
-            reason: `Streamed destination SHA-256 mismatch on ${destId}: expected ${item.sourceSha256}, got ${actualSha256}.`,
+            reason: `Streamed destination SHA-256 mismatch on ${destId}: expected ${expectedSha256}, got ${actualSha256}.`,
           };
         }
 
@@ -1349,6 +1686,13 @@ export function createGoogleDriveHandoverAdapter(
             };
           }
         }
+      }
+
+      if (!expectedSha256 && item.sizeBytes > 0 && !(item.md5Checksum && destMeta.md5Checksum)) {
+        return {
+          ok: false,
+          reason: `Checksum verification could not be established for ${destId}.`,
+        };
       }
 
       return { ok: true };

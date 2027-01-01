@@ -16,6 +16,7 @@ import {
   createFullServerCloudByosTransport,
   createServerByosBroker,
 } from '../../src/lib/serverByosBroker';
+import { resolveEffectiveDriveDeletePolicy } from '../../src/lib/driveProtectionPolicy';
 import type { WorkspaceBackupSnapshot } from '../../src/types/crm';
 
 async function createLegacyTestBroker(tokenStore: GoogleByosTokenStore, fetchMock: typeof fetch) {
@@ -31,6 +32,7 @@ async function createLegacyTestBroker(tokenStore: GoogleByosTokenStore, fetchMoc
     tokenStore,
     oauthFetch: fetchMock,
     folderRegistry,
+    checkDeletePolicy: async () => resolveEffectiveDriveDeletePolicy({ workspaceOverride: true }),
   });
 }
 

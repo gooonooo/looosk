@@ -295,8 +295,29 @@ export function createWorkspaceAuthorityOutboxService(
           const oldTokensOk = Boolean(errDetails?.oldAdminTokensRevoked ?? tokensOk);
           const newTokensOk = Boolean(errDetails?.newAdminTokensRevoked ?? tokensOk);
 
+          const NON_RETRYABLE_CODES = new Set([
+            'WORKSPACE_NOT_FOUND',
+            'FIREBASE_NEW_ADMIN_NOT_FOUND',
+            'FIREBASE_OLD_ADMIN_NOT_FOUND',
+            'INVALID_ARGUMENT',
+            'PERMANENT_FAILURE',
+            'NOT_FOUND',
+          ]);
+          const explicitRetryable =
+            err && typeof err === 'object' && 'retryable' in err
+              ? (err as { retryable?: unknown }).retryable
+              : undefined;
+          const rawStatus =
+            err && typeof err === 'object' && 'status' in err
+              ? Number((err as { status?: unknown }).status)
+              : NaN;
+          const isPermanentFailure =
+            explicitRetryable === false ||
+            NON_RETRYABLE_CODES.has(code) ||
+            (Number.isFinite(rawStatus) && (rawStatus === 400 || rawStatus === 404) && explicitRetryable !== true);
+
           const nextAttempts = item.attempts + 1;
-          const exhausted = nextAttempts >= (item.maxAttempts || defaultMaxAttempts);
+          const exhausted = isPermanentFailure || nextAttempts >= (item.maxAttempts || defaultMaxAttempts);
           const nextStatus: AuthorityOutboxStatus = exhausted ? 'failed_permanent' : 'pending';
           const backoffMs = computeBoundedBackoffMs(nextAttempts, baseBackoffMs, maxBackoffMs);
           const nextRetryIso = new Date(nowMs() + backoffMs).toISOString();

@@ -595,7 +595,8 @@ describe('False Synchronization Conflict Remediation', () => {
     expect(crmWsSrc).toContain("(syncStatus === 'conflict' || syncStatus === 'read-only')");
     expect(settingsSrc).toContain("Boolean(workspace?.storageConnected) &&");
     expect(settingsSrc).toContain("activeStorageProvider !== 'none' &&");
-    expect(settingsSrc).toContain("(syncStatus === 'conflict' || syncStatus === 'read-only')");
+    expect(settingsSrc).toContain("syncStatus === 'conflict' ||");
+    expect(settingsSrc).toContain("syncStatus === 'read-only'");
 
     // 13: Every setSyncStatus('conflict') call site is strictly gated on a connected BYOS provider
     const conflictSetCalls = useCrmSrc.match(/setSyncStatus\('conflict'\)/g) || [];

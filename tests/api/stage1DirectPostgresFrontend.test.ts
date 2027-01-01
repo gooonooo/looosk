@@ -805,7 +805,7 @@ describe('Stage 1 — Direct PostgreSQL-First Frontend Save & Load (PGlite)', ()
     const visBlockIdx = serverSrc.indexOf('getWorkspaceStaffVisibilityMode: async (workspaceId)');
     expect(visBlockIdx).toBeGreaterThan(-1);
     const visBlock = serverSrc.slice(visBlockIdx, visBlockIdx + 500);
-    expect(visBlock.includes('syncHub.listRecordsSince')).toBe(true);
+    expect(visBlock.includes('syncHub.getLatestWorkspaceSettingsRecord')).toBe(true);
     expect(visBlock.includes('serverByosBroker.readBrokeredSnapshot')).toBe(false);
   });
 });

@@ -159,8 +159,8 @@ describe('PostgreSQL URL-encoded special character passwords & migration status'
       expect(after.upToDate).toBe(true);
       expect(after.missingTables).toEqual([]);
       expect(after.currentVersion).toBe(after.latestExpectedVersion);
-      expect(after.currentVersion).toBe(11);
-      expect(after.appliedVersions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+      expect(after.currentVersion).toBe(15);
+      expect(after.appliedVersions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
 
       const app = await createApp({
         enableVite: false,

@@ -31,11 +31,13 @@ describe('Phase 1: Personal account & company workspace lifecycle', () => {
   });
 
   beforeEach(async () => {
-    await executor.query('DELETE FROM workspace_ownership_audit_events');
-    await executor.query('DELETE FROM workspace_processed_payments');
-    await executor.query('DELETE FROM workspace_memberships');
-    await executor.query('DELETE FROM workspace_records');
-    await executor.query('DELETE FROM workspace_accounts');
+    await executor.transaction(async (tx) => {
+      await tx.query('DELETE FROM workspace_ownership_audit_events');
+      await tx.query('DELETE FROM workspace_processed_payments');
+      await tx.query('DELETE FROM workspace_memberships');
+      await tx.query('DELETE FROM workspace_records');
+      await tx.query('DELETE FROM workspace_accounts');
+    });
   });
 
   afterAll(async () => {

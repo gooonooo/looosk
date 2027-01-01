@@ -21,13 +21,15 @@ describe('Phase 2: Hashed invitation codes & concurrent-safe workspace membershi
   });
 
   beforeEach(async () => {
-    await executor.query('DELETE FROM workspace_ownership_audit_events');
-    await executor.query('DELETE FROM workspace_invite_redemptions');
-    await executor.query('DELETE FROM workspace_invite_codes');
-    await executor.query('DELETE FROM workspace_processed_payments');
-    await executor.query('DELETE FROM workspace_memberships');
-    await executor.query('DELETE FROM workspace_records');
-    await executor.query('DELETE FROM workspace_accounts');
+    await executor.transaction(async (tx) => {
+      await tx.query('DELETE FROM workspace_ownership_audit_events');
+      await tx.query('DELETE FROM workspace_invite_redemptions');
+      await tx.query('DELETE FROM workspace_invite_codes');
+      await tx.query('DELETE FROM workspace_processed_payments');
+      await tx.query('DELETE FROM workspace_memberships');
+      await tx.query('DELETE FROM workspace_records');
+      await tx.query('DELETE FROM workspace_accounts');
+    });
 
     const lifecycle = createWorkspaceLifecycleService(executor);
     const created = await lifecycle.createCompanyWorkspaceFromVerifiedPayment({

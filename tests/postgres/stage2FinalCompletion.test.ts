@@ -445,6 +445,39 @@ describe('Stage 2 Final Completion & Verification Regressions', () => {
       email: 'owner@acme.test',
     });
 
+    await executor.transaction(async (tx) => {
+      for (const [uid, role, email] of [
+        [ownerUid, 'company_admin', 'owner@acme.test'],
+        [staffUid, 'company_staff', 'staff1@acme.test'],
+        [staff2Uid, 'company_staff', 'staff2@acme.test'],
+      ] as const) {
+        await tx.query(
+          `INSERT INTO workspace_accounts (uid, email, display_name, account_type)
+           VALUES ($1, $2, $1, $3)
+           ON CONFLICT (uid) DO NOTHING`,
+          [uid, email, role === 'company_admin' ? 'company_admin' : 'company_member']
+        );
+      }
+      await tx.query(
+        `INSERT INTO workspace_records (workspace_id, name, company_admin_uid, plan_key, subscription_status, seat_limit)
+         VALUES ($1, 'Stage 2 E2E Co', $2, 'business', 'active', 10)
+         ON CONFLICT (workspace_id) DO NOTHING`,
+        [wsId, ownerUid]
+      );
+      for (const [uid, role, email] of [
+        [ownerUid, 'company_admin', 'owner@acme.test'],
+        [staffUid, 'company_staff', 'staff1@acme.test'],
+        [staff2Uid, 'company_staff', 'staff2@acme.test'],
+      ] as const) {
+        await tx.query(
+          `INSERT INTO workspace_memberships (workspace_id, user_id, role, status, email, display_name)
+           VALUES ($1, $2, $3, 'active', $4, $2)
+           ON CONFLICT (workspace_id, user_id) DO NOTHING`,
+          [wsId, uid, role, email]
+        );
+      }
+    });
+
     await repo.upsertConnection({
       workspaceId: wsId,
       rootFolderId: 'drv_root',
@@ -636,6 +669,21 @@ describe('Stage 2 Final Completion & Verification Regressions', () => {
       firestoreApi: {
         isWorkspacePassActive: async () => true,
         isWorkspaceSuspended: async () => false,
+        transport: async ({ method, url }) => {
+          if (method === 'GET' && url.endsWith(`workspaces/${wsId}`)) {
+            return {
+              ok: true,
+              status: 200,
+              data: {
+                fields: {
+                  ownerId: { stringValue: ownerUid },
+                  subscriptionStatus: { stringValue: 'active' },
+                },
+              },
+            };
+          }
+          return { ok: true, status: 404, data: {} };
+        },
       },
       googleByosTokenStore: tokenStore,
       googleCalendarTokenStore: calendarTokenStore,

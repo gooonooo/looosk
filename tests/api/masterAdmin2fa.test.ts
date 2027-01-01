@@ -259,7 +259,7 @@ describe('Master Admin Subdomain Zero-Trust Routing, TOTP 2FA Gate & User/Plan C
       .set('Authorization', 'Bearer master-valid')
       .expect(200);
     expect(setupBootstrapRes.body.configured).toBe(false);
-    expect(setupBootstrapRes.body.fallbackAllowed).toBe(true);
+    expect(setupBootstrapRes.body.fallbackAllowed).toBe(false);
     expect(setupBootstrapRes.body.suggestedSecret).toMatch(/^[A-Z2-7]+$/);
     expect(setupBootstrapRes.body.qrDataUrl).toContain('data:image/png;base64,');
 

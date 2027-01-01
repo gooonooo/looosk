@@ -598,6 +598,12 @@ export interface BillingPersistenceStore {
     callerEmail: string;
     callerName: string;
     newOwnerUid: string;
+    reconcileIfMissing?: boolean;
+    authoritativeWorkspaceMeta?: {
+      name?: string;
+      newOwnerEmail?: string;
+      newOwnerName?: string;
+    };
   }) => Promise<TransferOwnershipResult>;
   revokeWorkspaceMemberExternalAccess?: (params: {
     workspaceId: string;
@@ -3367,6 +3373,8 @@ export function createFirebaseBillingStore(deps?: {
       callerEmail,
       callerName,
       newOwnerUid,
+      reconcileIfMissing = false,
+      authoritativeWorkspaceMeta,
     }) {
       try {
         if (!newOwnerUid || newOwnerUid === callerUid) {
@@ -3377,10 +3385,11 @@ export function createFirebaseBillingStore(deps?: {
 
         const txResult = await db.runTransaction(async (tx) => {
           const wsSnap = await tx.get(wsRef);
-          if (!wsSnap.exists) {
-            throw new BillingHttpError(404, 'Workspace not found.');
+          const wsExists = wsSnap.exists;
+          if (!wsExists && !reconcileIfMissing) {
+            throw new BillingHttpError(404, 'Workspace not found.', 'WORKSPACE_NOT_FOUND');
           }
-          const wsData = wsSnap.data() || {};
+          const wsData = wsExists ? wsSnap.data() || {} : {};
           if (wsData.suspended === true) {
             throw new BillingHttpError(403, 'Workspace is suspended and cannot transfer ownership.');
           }
@@ -3399,12 +3408,13 @@ export function createFirebaseBillingStore(deps?: {
           // Support idempotent replay when a previous attempt already flipped Firestore
           // to newOwnerUid and only Firebase Auth claims/token revocation needs retry.
           const alreadyTransferredInFirestore =
+            wsExists &&
             currentOwnerId === newOwnerUid &&
             targetMember?.role === 'company_admin' &&
             targetMember?.status === 'active' &&
             callerMember?.role === 'company_staff';
 
-          if (!alreadyTransferredInFirestore) {
+          if (wsExists && !alreadyTransferredInFirestore) {
             if (callerMember?.role === 'company_staff') {
               throw new BillingHttpError(403, 'Only the active Company Admin can transfer ownership.');
             }
@@ -3414,13 +3424,15 @@ export function createFirebaseBillingStore(deps?: {
               throw new BillingHttpError(403, 'Only the current Company Admin can transfer ownership.');
             }
 
-            if (!targetMemberSnap.exists || !targetMember) {
+            if (!reconcileIfMissing && (!targetMemberSnap.exists || !targetMember)) {
               throw new BillingHttpError(400, 'Selected member does not belong to this workspace.');
             }
             if (
-              targetMember.role !== 'company_staff' ||
-              targetMember.status !== 'active' ||
-              Boolean(targetMember.revokedAt)
+              !reconcileIfMissing &&
+              targetMember &&
+              (targetMember.role !== 'company_staff' ||
+                targetMember.status !== 'active' ||
+                Boolean(targetMember.revokedAt))
             ) {
               throw new BillingHttpError(
                 400,
@@ -3430,16 +3442,40 @@ export function createFirebaseBillingStore(deps?: {
           }
 
           const safeTargetMember = targetMember || {};
-          const newOwnerEmail = String(safeTargetMember.email || '').trim().slice(0, 200);
+          const newOwnerEmail = String(
+            safeTargetMember.email || authoritativeWorkspaceMeta?.newOwnerEmail || ''
+          )
+            .trim()
+            .slice(0, 200);
           const newOwnerName = String(
             safeTargetMember.displayName ||
               safeTargetMember.name ||
+              authoritativeWorkspaceMeta?.newOwnerName ||
               (newOwnerEmail ? newOwnerEmail.split('@')[0] : 'Workspace Owner')
           )
             .trim()
             .slice(0, 120);
 
-          if (!alreadyTransferredInFirestore) {
+          if (!wsExists && reconcileIfMissing) {
+            // PostgreSQL is authoritative; safely reconcile missing Firestore workspace metadata doc.
+            tx.set(
+              wsRef,
+              {
+                workspaceId,
+                companyId: workspaceId,
+                name: String(authoritativeWorkspaceMeta?.name || 'Workspace').slice(0, 160),
+                ownerId: newOwnerUid,
+                ownerUid: newOwnerUid,
+                ownerEmail: newOwnerEmail,
+                ownerName: newOwnerName,
+                reconciledFromPg: true,
+                reconciledAt: FieldValue.serverTimestamp(),
+                createdAt: FieldValue.serverTimestamp(),
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+              { merge: true }
+            );
+          } else if (!alreadyTransferredInFirestore) {
             tx.update(wsRef, {
               ownerId: newOwnerUid,
               ownerUid: newOwnerUid,

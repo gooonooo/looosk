@@ -143,7 +143,7 @@ function stringListEqual(a: string[] | undefined, b: string[] | undefined): bool
   return left.length === right.length && left.every((val, idx) => val === right[idx]);
 }
 
-function hasDealBusinessMutation(prev: Deal, next: Deal): boolean {
+export function hasDealBusinessMutation(prev: Deal, next: Deal): boolean {
   if ((prev.title || '') !== (next.title || '')) return true;
   if ((prev.pipelineId || '') !== (next.pipelineId || '')) return true;
   if ((prev.companyId || '') !== (next.companyId || '')) return true;
@@ -167,7 +167,7 @@ function hasDealBusinessMutation(prev: Deal, next: Deal): boolean {
   return false;
 }
 
-function hasNonStageMutationOnReopen(prev: Deal, next: Deal): boolean {
+export function hasNonStageMutationOnReopen(prev: Deal, next: Deal): boolean {
   if ((prev.title || '') !== (next.title || '')) return true;
   if ((prev.pipelineId || '') !== (next.pipelineId || '')) return true;
   if ((prev.companyId || '') !== (next.companyId || '')) return true;

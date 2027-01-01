@@ -276,8 +276,8 @@ describe('Strict Flat Two-Level Drive Hierarchy, PostgreSQL v2, Speed & Stage 0 
     cleanups.push(() => executor.drain());
 
     const firstMig = await runPostgresSyncMigrations(executor);
-    expect(firstMig.currentVersion).toBe(11);
-    expect(firstMig.appliedVersions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    expect(firstMig.currentVersion).toBe(15);
+    expect(firstMig.appliedVersions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
 
     const secondMig = await runPostgresSyncMigrations(executor);
     expect(secondMig.appliedVersions).toEqual([]);

@@ -191,6 +191,8 @@ export function classifyDriveHandoverHttpError(status: number): {
   if (status === 401) return { code: 'DRIVE_AUTH_EXPIRED', retryable: false };
   if (status === 403) return { code: 'DRIVE_PERMISSION_DENIED', retryable: false };
   if (status === 404) return { code: 'DRIVE_SOURCE_NOT_FOUND', retryable: false };
+  if (status === 410) return { code: 'DRIVE_SESSION_EXPIRED', retryable: true };
+  if (status === 416) return { code: 'DRIVE_RANGE_NOT_SATISFIABLE', retryable: true };
   if (status === 429) return { code: 'DRIVE_RATE_LIMITED', retryable: true };
   if (status >= 500) return { code: 'DRIVE_UPSTREAM_ERROR', retryable: true };
   return { code: 'DRIVE_HANDOVER_FAILED', retryable: false };
@@ -655,8 +657,105 @@ export async function cutoverStage2DriveReferencesInTx(
   return { tablesUpdated };
 }
 
-export function createDriveHandoverService(executor: PostgresExecutor) {
+export interface DriveHandoverServiceOptions {
+  leaseTtlMs?: number;
+  nowMs?: () => number;
+}
+
+export function createDriveHandoverService(
+  executor: PostgresExecutor,
+  serviceOptions: DriveHandoverServiceOptions = {}
+) {
   const lifecycle = createWorkspaceLifecycleService(executor);
+  const defaultLeaseTtlMs = Math.max(5_000, serviceOptions.leaseTtlMs ?? 90_000);
+  const nowMs = serviceOptions.nowMs ?? (() => Date.now());
+
+  async function claimPhaseLease(
+    migrationId: string,
+    leaseOwner?: string,
+    leaseTtlMs = defaultLeaseTtlMs
+  ): Promise<{ acquired: boolean; leaseOwner: string; leaseExpiresAtIso: string | null }> {
+    const owner = leaseOwner || `dh_worker_${process.pid}_${crypto.randomBytes(6).toString('hex')}`;
+    const nowIso = new Date(nowMs()).toISOString();
+    const expiresAtIso = new Date(nowMs() + Math.max(5_000, leaseTtlMs)).toISOString();
+    const res = await executor.query<{ id: string }>(
+      `UPDATE workspace_drive_handover_migrations
+       SET lease_owner = $2,
+           lease_expires_at = $3::timestamptz,
+           updated_at = NOW()
+       WHERE id = $1
+         AND (
+           lease_owner IS NULL
+           OR lease_owner = $2
+           OR lease_expires_at IS NULL
+           OR lease_expires_at < $4::timestamptz
+         )
+       RETURNING id`,
+      [migrationId, owner, expiresAtIso, nowIso]
+    );
+    return {
+      acquired: res.rows.length > 0,
+      leaseOwner: owner,
+      leaseExpiresAtIso: res.rows.length > 0 ? expiresAtIso : null,
+    };
+  }
+
+  async function renewPhaseLease(
+    migrationId: string,
+    leaseOwner: string,
+    leaseTtlMs = defaultLeaseTtlMs
+  ): Promise<boolean> {
+    const expiresAtIso = new Date(nowMs() + Math.max(5_000, leaseTtlMs)).toISOString();
+    const res = await executor.query<{ id: string }>(
+      `UPDATE workspace_drive_handover_migrations
+       SET lease_expires_at = $3::timestamptz,
+           updated_at = NOW()
+       WHERE id = $1 AND lease_owner = $2
+       RETURNING id`,
+      [migrationId, leaseOwner, expiresAtIso]
+    );
+    return res.rows.length > 0;
+  }
+
+  async function releasePhaseLease(
+    migrationId: string,
+    leaseOwner: string
+  ): Promise<void> {
+    await executor
+      .query(
+        `UPDATE workspace_drive_handover_migrations
+         SET lease_owner = NULL,
+             lease_expires_at = NULL,
+             updated_at = NOW()
+         WHERE id = $1 AND lease_owner = $2`,
+        [migrationId, leaseOwner]
+      )
+      .catch(() => undefined);
+  }
+
+  async function withPhaseLease<T>(
+    migrationId: string,
+    fn: (leaseOwner: string) => Promise<T>,
+    opts: { leaseOwner?: string; leaseTtlMs?: number } = {}
+  ): Promise<{ acquired: boolean; result?: T }> {
+    const ttlMs = Math.max(5_000, opts.leaseTtlMs ?? defaultLeaseTtlMs);
+    const claim = await claimPhaseLease(migrationId, opts.leaseOwner, ttlMs);
+    if (!claim.acquired) {
+      return { acquired: false };
+    }
+    const heartbeatIntervalMs = Math.max(2_000, Math.floor(ttlMs / 3));
+    const heartbeatTimer = setInterval(() => {
+      void renewPhaseLease(migrationId, claim.leaseOwner, ttlMs).catch(() => undefined);
+    }, heartbeatIntervalMs);
+    heartbeatTimer.unref?.();
+    try {
+      const result = await fn(claim.leaseOwner);
+      return { acquired: true, result };
+    } finally {
+      clearInterval(heartbeatTimer);
+      await releasePhaseLease(migrationId, claim.leaseOwner);
+    }
+  }
 
   async function refreshMigrationCounts(migrationId: string): Promise<DriveHandoverMigration> {
     const agg = await executor.query<Record<string, unknown>>(
@@ -761,10 +860,105 @@ export function createDriveHandoverService(executor: PostgresExecutor) {
       }
     }
 
-    // 1. Direct / consumer ownership transfers (only accepted if verified by Google API!)
-    const ownershipCandidates = pendingItems.filter(
+    // Helper to copy a single folder or file via streaming upload
+    const copyOne = async (item: DriveHandoverItem) => {
+      if (!adapter.streamCopyItem) {
+        await executor.query(
+          `UPDATE workspace_drive_handover_items
+           SET status = 'failed',
+               error_code = 'COPY_ADAPTER_MISSING',
+               error_message = 'Streaming copy adapter is not configured.',
+               attempts = attempts + 1,
+               updated_at = NOW()
+           WHERE migration_id = $1 AND source_drive_id = $2`,
+          [migration.id, item.sourceDriveId]
+        );
+        return;
+      }
+      try {
+        const destParent = item.sourceParentId
+          ? parentIdMap.get(item.sourceParentId) ?? null
+          : null;
+        const copied = await adapter.streamCopyItem({
+          item,
+          destinationParentId: destParent,
+          destinationGoogleAccount: destAccount,
+        });
+        parentIdMap.set(item.sourceDriveId, copied.destinationDriveId);
+        await executor.query(
+          `UPDATE workspace_drive_handover_items
+           SET status = 'copied',
+               destination_drive_id = $3,
+               destination_parent_id = $4,
+               destination_sha256 = $5,
+               source_sha256 = COALESCE($6, source_sha256),
+               resumable_session_uri = NULL,
+               attempts = attempts + 1,
+               error_code = NULL,
+               error_message = NULL,
+               updated_at = NOW()
+           WHERE migration_id = $1 AND source_drive_id = $2`,
+          [
+            migration.id,
+            item.sourceDriveId,
+            copied.destinationDriveId,
+            destParent,
+            copied.destinationSha256,
+            copied.sourceSha256 ?? null,
+          ]
+        );
+      } catch (err) {
+        const rawStatus =
+          typeof (err as { status?: unknown })?.status === 'number'
+            ? Number((err as { status: number }).status)
+            : 500;
+        const classified = classifyDriveHandoverHttpError(rawStatus);
+        const msg = (err instanceof Error ? err.message : String(err)).slice(0, 280);
+        await executor.query(
+          `UPDATE workspace_drive_handover_items
+           SET status = 'failed',
+               error_code = $3,
+               error_message = $4,
+               attempts = attempts + 1,
+               updated_at = NOW()
+           WHERE migration_id = $1 AND source_drive_id = $2`,
+          [migration.id, item.sourceDriveId, classified.code, msg]
+        );
+      }
+    };
+
+    // 1. Recreate destination folder hierarchy topologically FIRST so parentIdMap
+    // holds canonical destination folder IDs before ownership transfers move files into them.
+    const copyFolders = sortFoldersTopologically(
+      items.filter(
+        (i) =>
+          i.transferStrategy === 'copy_stream' &&
+          i.itemKind === 'folder' &&
+          i.status !== 'copied' &&
+          i.status !== 'verified' &&
+          i.status !== 'skipped'
+      )
+    );
+    if (copyFolders.length > 0) {
+      await executor.query(
+        `UPDATE workspace_drive_handover_migrations
+         SET status = 'copy_in_progress', updated_at = NOW()
+         WHERE id = $1`,
+        [migration.id]
+      );
+      for (const folder of copyFolders) {
+        await copyOne(folder);
+      }
+    }
+
+    // 2. Direct / consumer ownership transfers (only accepted if verified by Google API!)
+    const ownershipCandidatesRaw = pendingItems.filter(
       (i) => i.transferStrategy === 'ownership_transfer'
     );
+    const ownershipCandidates = [
+      ...sortFoldersTopologically(ownershipCandidatesRaw.filter((i) => i.itemKind === 'folder')),
+      ...ownershipCandidatesRaw.filter((i) => i.itemKind !== 'folder'),
+    ];
     if (ownershipCandidates.length > 0) {
       await executor.query(
         `UPDATE workspace_drive_handover_migrations
@@ -784,25 +978,33 @@ export function createDriveHandoverService(executor: PostgresExecutor) {
           continue;
         }
         try {
+          const destParentForOwnership = item.sourceParentId
+            ? parentIdMap.get(item.sourceParentId) ?? null
+            : null;
           const res = await adapter.requestAndVerifyOwnershipTransfer({
             item,
             destinationGoogleAccount: destAccount,
+            destinationParentId: destParentForOwnership,
           });
           if (res.accepted) {
             await executor.query(
               `UPDATE workspace_drive_handover_items
                SET status = 'ownership_accepted',
                    destination_drive_id = source_drive_id,
+                   destination_parent_id = COALESCE($3, destination_parent_id),
                    destination_sha256 = source_sha256,
                    attempts = attempts + 1,
                    error_code = NULL,
                    error_message = NULL,
                    updated_at = NOW()
                WHERE migration_id = $1 AND source_drive_id = $2`,
-              [migration.id, item.sourceDriveId]
+              [migration.id, item.sourceDriveId, destParentForOwnership]
             );
             item.status = 'ownership_accepted';
             item.destinationDriveId = item.sourceDriveId;
+            if (destParentForOwnership) {
+              item.destinationParentId = destParentForOwnership;
+            }
             item.destinationSha256 = item.sourceSha256;
             parentIdMap.set(item.sourceDriveId, item.sourceDriveId);
           } else if (res.requested && adapter.streamCopyItem) {
@@ -860,17 +1062,7 @@ export function createDriveHandoverService(executor: PostgresExecutor) {
       }
     }
 
-    // 2. Streaming copy: folders sorted parent-before-child, then bounded-concurrency files
-    const copyFolders = sortFoldersTopologically(
-      items.filter(
-        (i) =>
-          i.transferStrategy === 'copy_stream' &&
-          i.itemKind === 'folder' &&
-          i.status !== 'copied' &&
-          i.status !== 'verified' &&
-          i.status !== 'skipped'
-      )
-    );
+    // 3. Streaming copy for remaining files (including ownership_transfer fallbacks)
     const copyFiles = items.filter(
       (i) =>
         i.transferStrategy === 'copy_stream' &&
@@ -879,84 +1071,13 @@ export function createDriveHandoverService(executor: PostgresExecutor) {
         i.status !== 'verified' &&
         i.status !== 'skipped'
     );
-
-    if (copyFolders.length > 0 || copyFiles.length > 0) {
+    if (copyFiles.length > 0) {
       await executor.query(
         `UPDATE workspace_drive_handover_migrations
          SET status = 'copy_in_progress', updated_at = NOW()
          WHERE id = $1`,
         [migration.id]
       );
-
-      const copyOne = async (item: DriveHandoverItem) => {
-        if (!adapter.streamCopyItem) {
-          await executor.query(
-            `UPDATE workspace_drive_handover_items
-             SET status = 'failed',
-                 error_code = 'COPY_ADAPTER_MISSING',
-                 error_message = 'Streaming copy adapter is not configured.',
-                 attempts = attempts + 1,
-                 updated_at = NOW()
-             WHERE migration_id = $1 AND source_drive_id = $2`,
-            [migration.id, item.sourceDriveId]
-          );
-          return;
-        }
-        try {
-          const destParent = item.sourceParentId
-            ? parentIdMap.get(item.sourceParentId) ?? null
-            : null;
-          const copied = await adapter.streamCopyItem({
-            item,
-            destinationParentId: destParent,
-            destinationGoogleAccount: destAccount,
-          });
-          parentIdMap.set(item.sourceDriveId, copied.destinationDriveId);
-          await executor.query(
-            `UPDATE workspace_drive_handover_items
-             SET status = 'copied',
-                 destination_drive_id = $3,
-                 destination_parent_id = $4,
-                 destination_sha256 = $5,
-                 source_sha256 = COALESCE($6, source_sha256),
-                 resumable_session_uri = NULL,
-                 attempts = attempts + 1,
-                 error_code = NULL,
-                 error_message = NULL,
-                 updated_at = NOW()
-             WHERE migration_id = $1 AND source_drive_id = $2`,
-            [
-              migration.id,
-              item.sourceDriveId,
-              copied.destinationDriveId,
-              destParent,
-              copied.destinationSha256,
-              copied.sourceSha256 ?? null,
-            ]
-          );
-        } catch (err) {
-          const rawStatus =
-            typeof (err as { status?: unknown })?.status === 'number'
-              ? Number((err as { status: number }).status)
-              : 500;
-          const classified = classifyDriveHandoverHttpError(rawStatus);
-          const msg = (err instanceof Error ? err.message : String(err)).slice(0, 280);
-          await executor.query(
-            `UPDATE workspace_drive_handover_items
-             SET status = 'failed',
-                 error_code = $3,
-                 error_message = $4,
-                 attempts = attempts + 1,
-                 updated_at = NOW()
-             WHERE migration_id = $1 AND source_drive_id = $2`,
-            [migration.id, item.sourceDriveId, classified.code, msg]
-          );
-        }
-      };
-
-      for (const folder of copyFolders) {
-        await copyOne(folder);
-      }
       await runBoundedConcurrency(copyFiles, params.concurrency ?? 3, copyOne);
     }
 
@@ -1193,6 +1314,28 @@ export function createDriveHandoverService(executor: PostgresExecutor) {
   }
 
   return {
+    claimPhaseLease,
+    renewPhaseLease,
+    releasePhaseLease,
+
+    async listRecoverableMigrations(limit = 25): Promise<DriveHandoverMigration[]> {
+      const nowIso = new Date(nowMs()).toISOString();
+      const res = await executor.query<Record<string, unknown>>(
+        `SELECT * FROM workspace_drive_handover_migrations
+         WHERE status IN (
+           'inventory_in_progress',
+           'ownership_transfer_in_progress',
+           'copy_in_progress',
+           'verification_in_progress'
+         )
+         AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at < $1::timestamptz)
+         ORDER BY updated_at ASC
+         LIMIT $2`,
+        [nowIso, Math.max(1, Math.min(100, limit))]
+      );
+      return res.rows.map(mapMigrationRow);
+    },
+
     async startMigration(input: {
       workspaceId: string;
       callerUid: string;
@@ -1416,9 +1559,11 @@ export function createDriveHandoverService(executor: PostgresExecutor) {
       migrationId: string;
       adapter: DriveHandoverAdapter;
       requireOAuthBinding?: boolean;
+      leaseOwner?: string;
+      leaseTtlMs?: number;
     }): Promise<DriveHandoverMigration> {
-      const lockOutcome = await executor.withAdvisoryLock(
-        `drive_handover_exec:${input.migrationId}`,
+      const lockOutcome = await withPhaseLease(
+        input.migrationId,
         async () => {
           const { migration } = await this.getMigration(input);
 
@@ -1725,7 +1870,8 @@ export function createDriveHandoverService(executor: PostgresExecutor) {
           }
 
           return refreshMigrationCounts(migration.id);
-        }
+        },
+        { leaseOwner: input.leaseOwner, leaseTtlMs: input.leaseTtlMs }
       );
 
       if (!lockOutcome.acquired) {
@@ -1749,9 +1895,11 @@ export function createDriveHandoverService(executor: PostgresExecutor) {
       adapter: DriveHandoverAdapter;
       concurrency?: number;
       requireOAuthBinding?: boolean;
+      leaseOwner?: string;
+      leaseTtlMs?: number;
     }): Promise<DriveHandoverMigration> {
-      const lockOutcome = await executor.withAdvisoryLock(
-        `drive_handover_exec:${input.migrationId}`,
+      const lockOutcome = await withPhaseLease(
+        input.migrationId,
         async () => {
           const { migration, items } = await this.getMigration(input);
           if (migration.status === 'completed' || migration.status === 'destination_activated') {
@@ -1786,7 +1934,8 @@ export function createDriveHandoverService(executor: PostgresExecutor) {
             );
           }
           return updated;
-        }
+        },
+        { leaseOwner: input.leaseOwner, leaseTtlMs: input.leaseTtlMs }
       );
 
       if (!lockOutcome.acquired) {
@@ -1809,9 +1958,11 @@ export function createDriveHandoverService(executor: PostgresExecutor) {
       callerUid: string;
       migrationId: string;
       adapter: DriveHandoverAdapter;
+      leaseOwner?: string;
+      leaseTtlMs?: number;
     }): Promise<DriveHandoverMigration> {
-      const lockOutcome = await executor.withAdvisoryLock(
-        `drive_handover_exec:${input.migrationId}`,
+      const lockOutcome = await withPhaseLease(
+        input.migrationId,
         async () => {
           const { migration } = await this.getMigration(input);
           if (migration.status === 'completed' || migration.status === 'destination_activated') {
@@ -1825,7 +1976,8 @@ export function createDriveHandoverService(executor: PostgresExecutor) {
             migration,
             adapter: input.adapter,
           });
-        }
+        },
+        { leaseOwner: input.leaseOwner, leaseTtlMs: input.leaseTtlMs }
       );
 
       if (!lockOutcome.acquired) {
@@ -1851,9 +2003,11 @@ export function createDriveHandoverService(executor: PostgresExecutor) {
       adapter: DriveHandoverAdapter;
       concurrency?: number;
       requireOAuthBinding?: boolean;
+      leaseOwner?: string;
+      leaseTtlMs?: number;
     }): Promise<DriveHandoverMigration> {
-      const lockOutcome = await executor.withAdvisoryLock(
-        `drive_handover_exec:${input.migrationId}`,
+      const lockOutcome = await withPhaseLease(
+        input.migrationId,
         async () => {
           const { migration, items } = await this.getMigration(input);
           if (migration.driveType === 'shared_drive') {
@@ -1883,7 +2037,8 @@ export function createDriveHandoverService(executor: PostgresExecutor) {
             concurrency: input.concurrency,
           });
           return verifyTransfersUnlocked({ migration, adapter: input.adapter });
-        }
+        },
+        { leaseOwner: input.leaseOwner, leaseTtlMs: input.leaseTtlMs }
       );
 
       if (!lockOutcome.acquired) {

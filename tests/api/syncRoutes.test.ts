@@ -364,7 +364,8 @@ describe('PostgreSQL Sync, RBAC, SSE Cursor Replay, and Manual/4h Cloud Archival
         },
       });
     expect(staffEditClosed.status).toBe(403);
-    expect(staffEditClosed.body.code).toBe('DEAL_LOCKED');
+    // In assigned visibility mode, RBAC denies modifying another member's deal before deal-lock check.
+    expect(staffEditClosed.body.error).toMatch(/assigned record|locked/i);
 
     // 5. Staff cannot manually trigger archive-now -> 403
     const staffArchive = await request(app)
@@ -403,10 +404,17 @@ describe('PostgreSQL Sync, RBAC, SSE Cursor Replay, and Manual/4h Cloud Archival
     expect(statusAfterClean.body.pendingTemporaryOpsCount).toBe(0);
     expect(statusAfterClean.body.state.lastVerifiedSeqWatermark).toBe(1);
 
-    // 8. Return restore from Drive + reconcile
-    const restored = await request(app)
+    // 8. Return restore from Drive + reconcile (assigned-mode RBAC filters Admin's private deal from Staff)
+    const staffRestored = await request(app)
       .get('/api/workspaces/ws_sync_a/sync/restore')
       .set('Authorization', 'Bearer tok-staff-a');
+    expect(staffRestored.status).toBe(200);
+    expect(staffRestored.body.mode).toBe('full_reconcile');
+    expect(staffRestored.body.snapshot.deals).toHaveLength(0);
+
+    const restored = await request(app)
+      .get('/api/workspaces/ws_sync_a/sync/restore')
+      .set('Authorization', 'Bearer tok-admin-a');
     expect(restored.status).toBe(200);
     expect(restored.body.mode).toBe('full_reconcile');
     expect(restored.body.snapshot.deals).toHaveLength(1);
@@ -491,5 +499,235 @@ describe('PostgreSQL Sync, RBAC, SSE Cursor Replay, and Manual/4h Cloud Archival
       `/api/workspaces/ws_sync_a/sync/events?ticket=${encodeURIComponent(ticket)}&cursor=1`
     );
     expect(reuseRes.status).toBe(401);
+  });
+
+  it('enforces closed Won/Lost deal mutation locks for Staff, deal owners, and Company Admin until explicit reopen', async () => {
+    const { app, pgExecutor } = await buildTestSyncApp();
+    await runPostgresSyncMigrations(pgExecutor);
+
+    // Seed a Won deal owned by Staff A and a Lost deal owned by Admin A
+    const createStaffWon = await request(app)
+      .post('/api/workspaces/ws_sync_a/sync/operations')
+      .set('Authorization', 'Bearer tok-admin-a')
+      .send({
+        operationId: 'op_cd_create_staff_won',
+        module: 'deals',
+        recordId: 'deal_cd_staff_won',
+        opType: 'create',
+        baseRevision: 0,
+        payload: {
+          id: 'deal_cd_staff_won',
+          title: 'Staff Won Deal',
+          status: 'Won',
+          stage: 'Closed Won',
+          value: 25000,
+          ownerId: 'uid_staff_a',
+        },
+      });
+    expect(createStaffWon.status).toBe(200);
+
+    const createAdminLost = await request(app)
+      .post('/api/workspaces/ws_sync_a/sync/operations')
+      .set('Authorization', 'Bearer tok-admin-a')
+      .send({
+        operationId: 'op_cd_create_admin_lost',
+        module: 'deals',
+        recordId: 'deal_cd_admin_lost',
+        opType: 'create',
+        baseRevision: 0,
+        payload: {
+          id: 'deal_cd_admin_lost',
+          title: 'Admin Lost Deal',
+          status: 'Lost',
+          stage: 'Closed Lost',
+          value: 40000,
+          ownerId: 'uid_admin_a',
+        },
+      });
+    expect(createAdminLost.status).toBe(200);
+
+    // 1. Non-owner Staff cannot edit, reopen, or delete Admin's Lost deal
+    const staffMutateAdmin = await request(app)
+      .post('/api/workspaces/ws_sync_a/sync/operations')
+      .set('Authorization', 'Bearer tok-staff-a')
+      .send({
+        operationId: 'op_cd_staff_mutate_admin',
+        module: 'deals',
+        recordId: 'deal_cd_admin_lost',
+        opType: 'update',
+        baseRevision: 1,
+        changedFields: ['value'],
+        payload: { value: 1 },
+      });
+    expect(staffMutateAdmin.status).toBe(403);
+
+    const staffReopenAdmin = await request(app)
+      .post('/api/workspaces/ws_sync_a/sync/operations')
+      .set('Authorization', 'Bearer tok-staff-a')
+      .send({
+        operationId: 'op_cd_staff_reopen_admin',
+        module: 'deals',
+        recordId: 'deal_cd_admin_lost',
+        opType: 'update',
+        baseRevision: 1,
+        changedFields: ['status', 'stage'],
+        payload: { status: 'Open', stage: 'Proposal' },
+      });
+    expect(staffReopenAdmin.status).toBe(403);
+
+    const staffDeleteAdmin = await request(app)
+      .post('/api/workspaces/ws_sync_a/sync/operations')
+      .set('Authorization', 'Bearer tok-staff-a')
+      .send({
+        operationId: 'op_cd_staff_del_admin',
+        module: 'deals',
+        recordId: 'deal_cd_admin_lost',
+        opType: 'delete',
+        baseRevision: 1,
+        payload: {},
+      });
+    expect(staffDeleteAdmin.status).toBe(403);
+
+    // 2. Deal owner cannot mutate protected fields while keeping deal Won -> 409 DEAL_LOCKED
+    const ownerEditWon = await request(app)
+      .post('/api/workspaces/ws_sync_a/sync/operations')
+      .set('Authorization', 'Bearer tok-staff-a')
+      .send({
+        operationId: 'op_cd_owner_edit_won',
+        module: 'deals',
+        recordId: 'deal_cd_staff_won',
+        opType: 'update',
+        baseRevision: 1,
+        changedFields: ['value'],
+        payload: { value: 1 },
+      });
+    expect(ownerEditWon.status).toBe(409);
+    expect(ownerEditWon.body.code).toBe('DEAL_LOCKED');
+
+    // 3. Deal owner cannot delete untrashed Won deal -> 409 DEAL_LOCKED
+    const ownerDeleteWon = await request(app)
+      .post('/api/workspaces/ws_sync_a/sync/operations')
+      .set('Authorization', 'Bearer tok-staff-a')
+      .send({
+        operationId: 'op_cd_owner_del_won',
+        module: 'deals',
+        recordId: 'deal_cd_staff_won',
+        opType: 'delete',
+        baseRevision: 1,
+        payload: {},
+      });
+    expect(ownerDeleteWon.status).toBe(409);
+    expect(ownerDeleteWon.body.code).toBe('DEAL_LOCKED');
+
+    // 4. Deal owner cannot sneak value mutation into a reopen operation -> 409 DEAL_LOCKED
+    const ownerReopenAndMutate = await request(app)
+      .post('/api/workspaces/ws_sync_a/sync/operations')
+      .set('Authorization', 'Bearer tok-staff-a')
+      .send({
+        operationId: 'op_cd_owner_reopen_val',
+        module: 'deals',
+        recordId: 'deal_cd_staff_won',
+        opType: 'update',
+        baseRevision: 1,
+        changedFields: ['status', 'stage', 'value'],
+        payload: { status: 'Open', stage: 'Proposal', value: 999 },
+      });
+    expect(ownerReopenAndMutate.status).toBe(409);
+    expect(ownerReopenAndMutate.body.code).toBe('DEAL_LOCKED');
+
+    // 5. Company Admin also cannot mutate protected fields on a closed deal without reopening -> 409 DEAL_LOCKED
+    const adminEditLost = await request(app)
+      .post('/api/workspaces/ws_sync_a/sync/operations')
+      .set('Authorization', 'Bearer tok-admin-a')
+      .send({
+        operationId: 'op_cd_admin_edit_lost',
+        module: 'deals',
+        recordId: 'deal_cd_admin_lost',
+        opType: 'update',
+        baseRevision: 1,
+        changedFields: ['value'],
+        payload: { value: 50000 },
+      });
+    expect(adminEditLost.status).toBe(409);
+    expect(adminEditLost.body.code).toBe('DEAL_LOCKED');
+
+    // 6. Deal owner CAN explicitly reopen (stage/status only) and THEN edit value
+    const ownerReopen = await request(app)
+      .post('/api/workspaces/ws_sync_a/sync/operations')
+      .set('Authorization', 'Bearer tok-staff-a')
+      .send({
+        operationId: 'op_cd_owner_reopen_ok',
+        module: 'deals',
+        recordId: 'deal_cd_staff_won',
+        opType: 'update',
+        baseRevision: 1,
+        changedFields: ['status', 'stage'],
+        payload: { status: 'Open', stage: 'Proposal' },
+      });
+    expect(ownerReopen.status).toBe(200);
+
+    const ownerEditAfterReopen = await request(app)
+      .post('/api/workspaces/ws_sync_a/sync/operations')
+      .set('Authorization', 'Bearer tok-staff-a')
+      .send({
+        operationId: 'op_cd_owner_edit_after_reopen',
+        module: 'deals',
+        recordId: 'deal_cd_staff_won',
+        opType: 'update',
+        baseRevision: 2,
+        changedFields: ['value'],
+        payload: { value: 30000 },
+      });
+    expect(ownerEditAfterReopen.status).toBe(200);
+
+    // 7. Company Admin CAN explicitly reopen Lost deal (stage/status only)
+    const adminReopen = await request(app)
+      .post('/api/workspaces/ws_sync_a/sync/operations')
+      .set('Authorization', 'Bearer tok-admin-a')
+      .send({
+        operationId: 'op_cd_admin_reopen_ok',
+        module: 'deals',
+        recordId: 'deal_cd_admin_lost',
+        opType: 'update',
+        baseRevision: 1,
+        changedFields: ['status', 'stage'],
+        payload: { status: 'Open', stage: 'Discovery' },
+      });
+    expect(adminReopen.status).toBe(200);
+
+    // 8. Non-business metadata/no-op update on closed deal remains allowed
+    const createNoopWon = await request(app)
+      .post('/api/workspaces/ws_sync_a/sync/operations')
+      .set('Authorization', 'Bearer tok-admin-a')
+      .send({
+        operationId: 'op_cd_noop_create',
+        module: 'deals',
+        recordId: 'deal_cd_noop',
+        opType: 'create',
+        baseRevision: 0,
+        payload: {
+          id: 'deal_cd_noop',
+          title: 'Noop Won',
+          status: 'Won',
+          stage: 'Closed Won',
+          value: 1000,
+          ownerId: 'uid_admin_a',
+        },
+      });
+    expect(createNoopWon.status).toBe(200);
+
+    const adminNoopUpdate = await request(app)
+      .post('/api/workspaces/ws_sync_a/sync/operations')
+      .set('Authorization', 'Bearer tok-admin-a')
+      .send({
+        operationId: 'op_cd_noop_update',
+        module: 'deals',
+        recordId: 'deal_cd_noop',
+        opType: 'update',
+        baseRevision: 1,
+        changedFields: ['updatedAt'],
+        payload: { updatedAt: '2027-01-01T12:00:00.000Z' },
+      });
+    expect(adminNoopUpdate.status).toBe(200);
   });
 });

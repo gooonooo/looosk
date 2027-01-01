@@ -520,16 +520,24 @@ describe('Phase 4A Critical P0 Remediation', () => {
   });
 
   beforeEach(async () => {
-    await executor.query(`DELETE FROM workspace_drive_handover_items`);
-    await executor.query(`DELETE FROM workspace_drive_handover_migrations`);
-    await executor.query(`DELETE FROM workspace_drive_connections`);
-    await executor.query(`DELETE FROM workspace_drive_files`);
-    await executor.query(`DELETE FROM workspace_member_drive_folders`);
-    await executor.query(`DELETE FROM workspace_shared_drive_folders`);
-    await executor.query(`DELETE FROM workspace_drive_collection_sync`);
-    await executor.query(`DELETE FROM workspace_memberships`);
-    await executor.query(`DELETE FROM workspace_records`);
-    await executor.query(`DELETE FROM workspace_accounts`);
+    await executor.transaction(async (tx) => {
+      await tx.query(`DELETE FROM workspace_drive_handover_items`);
+      await tx.query(`DELETE FROM workspace_drive_handover_migrations`);
+      await tx.query(`DELETE FROM workspace_drive_connections`);
+      await tx.query(`DELETE FROM workspace_drive_files`);
+      await tx.query(`DELETE FROM workspace_member_drive_folders`);
+      await tx.query(`DELETE FROM workspace_shared_drive_folders`);
+      await tx.query(`DELETE FROM workspace_drive_collection_sync`);
+      await tx.query(`DELETE FROM workspace_invite_redemptions`);
+      await tx.query(`DELETE FROM workspace_invite_codes`);
+      await tx.query(`DELETE FROM workspace_admin_transfers`);
+      await tx.query(`DELETE FROM workspace_authority_outbox`);
+      await tx.query(`DELETE FROM workspace_staff_departures`);
+      await tx.query(`DELETE FROM workspace_processed_payments`);
+      await tx.query(`DELETE FROM workspace_memberships`);
+      await tx.query(`DELETE FROM workspace_records`);
+      await tx.query(`DELETE FROM workspace_accounts`);
+    });
   });
 
   it('P0 Requirement 1: Mixed folder/file ownership-transfer hierarchy with folder-first execution & move', async () => {

@@ -8,6 +8,7 @@ import {
   createFullServerCloudByosTransport,
   createServerByosBroker,
 } from '../../src/lib/serverByosBroker';
+import { resolveEffectiveDriveDeletePolicy } from '../../src/lib/driveProtectionPolicy';
 import {
   STAGE3_CANONICAL_ARCHIVE_FORMAT_SPEC,
   StorageServiceError,
@@ -270,6 +271,7 @@ describe('Stage 2 Google Drive BYOS Foundation (Mocked Google Drive API)', () =>
       accessToken: 'mock-access-token',
       fetchImpl: mockFetch,
       folderRegistry,
+      checkDeletePolicy: async () => resolveEffectiveDriveDeletePolicy({ workspaceOverride: true }),
     });
 
     const csvPayload = new TextEncoder().encode('name,email\nAda,ada@example.com');

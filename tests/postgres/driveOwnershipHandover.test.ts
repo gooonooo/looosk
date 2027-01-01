@@ -23,13 +23,15 @@ describe('Phase 4: Google Drive ownership & connection handover engine', () => {
   });
 
   beforeEach(async () => {
-    await executor.query('DELETE FROM workspace_ownership_audit_events');
-    await executor.query('DELETE FROM workspace_drive_handover_items');
-    await executor.query('DELETE FROM workspace_drive_handover_migrations');
-    await executor.query('DELETE FROM workspace_processed_payments');
-    await executor.query('DELETE FROM workspace_memberships');
-    await executor.query('DELETE FROM workspace_records');
-    await executor.query('DELETE FROM workspace_accounts');
+    await executor.transaction(async (tx) => {
+      await tx.query('DELETE FROM workspace_ownership_audit_events');
+      await tx.query('DELETE FROM workspace_drive_handover_items');
+      await tx.query('DELETE FROM workspace_drive_handover_migrations');
+      await tx.query('DELETE FROM workspace_processed_payments');
+      await tx.query('DELETE FROM workspace_memberships');
+      await tx.query('DELETE FROM workspace_records');
+      await tx.query('DELETE FROM workspace_accounts');
+    });
 
     const lifecycle = createWorkspaceLifecycleService(executor);
     const created = await lifecycle.createCompanyWorkspaceFromVerifiedPayment({

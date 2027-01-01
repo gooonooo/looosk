@@ -546,20 +546,22 @@ describe('Phase 3 — Real Google Drive BYOS Handover Integration', () => {
   });
 
   beforeEach(async () => {
-    await executor.query('DELETE FROM oauth_pending_states');
-    await executor.query('DELETE FROM workspace_ownership_audit_events');
-    await executor.query('DELETE FROM workspace_drive_handover_items');
-    await executor.query('DELETE FROM workspace_drive_handover_migrations');
-    await executor.query('DELETE FROM workspace_drive_folder_identities');
-    await executor.query('DELETE FROM workspace_drive_collection_sync');
-    await executor.query('DELETE FROM workspace_drive_files');
-    await executor.query('DELETE FROM workspace_shared_drive_folders');
-    await executor.query('DELETE FROM workspace_member_drive_folders');
-    await executor.query('DELETE FROM workspace_drive_connections');
-    await executor.query('DELETE FROM workspace_processed_payments');
-    await executor.query('DELETE FROM workspace_memberships');
-    await executor.query('DELETE FROM workspace_records');
-    await executor.query('DELETE FROM workspace_accounts');
+    await executor.transaction(async (tx) => {
+      await tx.query('DELETE FROM oauth_pending_states');
+      await tx.query('DELETE FROM workspace_ownership_audit_events');
+      await tx.query('DELETE FROM workspace_drive_handover_items');
+      await tx.query('DELETE FROM workspace_drive_handover_migrations');
+      await tx.query('DELETE FROM workspace_drive_folder_identities');
+      await tx.query('DELETE FROM workspace_drive_collection_sync');
+      await tx.query('DELETE FROM workspace_drive_files');
+      await tx.query('DELETE FROM workspace_shared_drive_folders');
+      await tx.query('DELETE FROM workspace_member_drive_folders');
+      await tx.query('DELETE FROM workspace_drive_connections');
+      await tx.query('DELETE FROM workspace_processed_payments');
+      await tx.query('DELETE FROM workspace_memberships');
+      await tx.query('DELETE FROM workspace_records');
+      await tx.query('DELETE FROM workspace_accounts');
+    });
 
     tokenStore = createGoogleByosTokenStore({
       backend: createMemoryCredentialBackend(),
