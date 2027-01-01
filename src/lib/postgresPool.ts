@@ -43,6 +43,15 @@ export interface PostgresExecutor extends PostgresQueryable {
     lockKey: string,
     fn: () => Promise<T>
   ): Promise<{ acquired: boolean; result?: T }>;
+  /**
+   * Acquires a transaction-scoped PostgreSQL advisory lock (pg_try_advisory_xact_lock)
+   * on a single checked-out PoolClient so nested transactions never consume a second
+   * pool connection and the lock is released automatically on COMMIT/ROLLBACK.
+   */
+  withAdvisoryLockTransaction?<T>(
+    lockKey: string,
+    fn: (tx: PostgresQueryable) => Promise<T>
+  ): Promise<{ acquired: boolean; result?: T }>;
   healthCheck(timeoutMs?: number): Promise<{ ok: boolean; latencyMs: number; error?: string }>;
   getStats(): PostgresPoolHealthStats;
   drain(): Promise<void>;
@@ -66,6 +75,17 @@ export class PostgresUnavailableError extends Error {
     this.name = 'PostgresUnavailableError';
     this.code = code;
   }
+}
+
+export async function runAdvisoryLockTransaction<T>(
+  executor: PostgresExecutor,
+  lockKey: string,
+  fn: (tx: PostgresQueryable) => Promise<T>
+): Promise<{ acquired: boolean; result?: T }> {
+  if (typeof executor.withAdvisoryLockTransaction === 'function') {
+    return executor.withAdvisoryLockTransaction(lockKey, fn);
+  }
+  return executor.withAdvisoryLock(lockKey, () => executor.transaction(fn));
 }
 
 export function hashAdvisoryLockKey(lockKey: string): { keyHigh: number; keyLow: number } {
@@ -338,6 +358,64 @@ export function createPgPoolExecutor(config: ParsedPostgresConfig): PostgresExec
         client.release();
       }
     },
+    async withAdvisoryLockTransaction<T>(
+      lockKey: string,
+      fn: (tx: PostgresQueryable) => Promise<T>
+    ): Promise<{ acquired: boolean; result?: T }> {
+      if (closed) {
+        throw new PostgresUnavailableError('PostgreSQL pool is shutting down.');
+      }
+      const { keyHigh, keyLow } = hashAdvisoryLockKey(lockKey);
+      let client: pg.PoolClient;
+      try {
+        client = await pool.connect();
+      } catch (err) {
+        return wrapQueryError(err);
+      }
+      let inTx = false;
+      try {
+        await client.query('BEGIN');
+        inTx = true;
+        const res = await client.query<{ locked: boolean }>(
+          'SELECT pg_try_advisory_xact_lock($1::int4, $2::int4) AS locked',
+          [keyHigh, keyLow]
+        );
+        const acquired = Boolean(res.rows[0]?.locked);
+        if (!acquired) {
+          await client.query('ROLLBACK').catch(() => undefined);
+          inTx = false;
+          return { acquired: false };
+        }
+        const txQuery: PostgresQueryable = {
+          async query<Row extends Record<string, unknown> = Record<string, unknown>>(
+            sql: string,
+            params: readonly unknown[] = []
+          ): Promise<SqlQueryResult<Row>> {
+            const qRes = await client.query<Row>(sql, [...params]);
+            return {
+              rows: qRes.rows,
+              rowCount: typeof qRes.rowCount === 'number' ? qRes.rowCount : qRes.rows.length,
+            };
+          },
+        };
+        const result = await fn(txQuery);
+        await client.query('COMMIT');
+        inTx = false;
+        lastConnected = true;
+        lastError = null;
+        return { acquired: true, result };
+      } catch (err) {
+        if (inTx) {
+          await client.query('ROLLBACK').catch(() => undefined);
+        }
+        if (isTransientPostgresError(err)) {
+          return wrapQueryError(err);
+        }
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
     async healthCheck(timeoutMs = 3_000) {
       const start = Date.now();
       lastHealthCheckAt = new Date().toISOString();
@@ -474,6 +552,40 @@ export function createPgliteExecutor(
       activeLocks.add(lockKey);
       try {
         const result = await fn();
+        return { acquired: true, result };
+      } finally {
+        activeLocks.delete(lockKey);
+      }
+    },
+    async withAdvisoryLockTransaction<T>(
+      lockKey: string,
+      fn: (tx: PostgresQueryable) => Promise<T>
+    ): Promise<{ acquired: boolean; result?: T }> {
+      if (closed) {
+        throw new PostgresUnavailableError('PGlite instance has been closed.');
+      }
+      if (activeLocks.has(lockKey)) {
+        return { acquired: false };
+      }
+      activeLocks.add(lockKey);
+      try {
+        const result = await serialize(async () =>
+          db.transaction(async (tx) => {
+            const wrapped: PostgresQueryable = {
+              async query<Row extends Record<string, unknown> = Record<string, unknown>>(
+                sql: string,
+                params: readonly unknown[] = []
+              ): Promise<SqlQueryResult<Row>> {
+                const res = await tx.query<Row>(sql, [...params]);
+                return {
+                  rows: res.rows,
+                  rowCount: typeof res.affectedRows === 'number' ? res.affectedRows : res.rows.length,
+                };
+              },
+            };
+            return fn(wrapped);
+          })
+        );
         return { acquired: true, result };
       } finally {
         activeLocks.delete(lockKey);

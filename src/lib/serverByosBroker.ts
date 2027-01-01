@@ -43,6 +43,13 @@ import {
   sanitizeWorkspaceFolderSlug,
 } from './storageProviders.ts';
 import type { WorkspaceDriveRepository } from './workspaceDriveRepository.ts';
+import {
+  assertDriveDeleteAllowed,
+  classifyDriveResourceType,
+  type DriveDeleteInitiateKind,
+  type EffectiveDriveDeletePolicy,
+  resolveEffectiveDriveDeletePolicy,
+} from './driveProtectionPolicy.ts';
 import type {
   CompanyCustomRole,
   LeadAssignmentRecord,
@@ -125,7 +132,12 @@ export interface ServerCloudByosTransport extends ByosFileTransport {
     externalId: string;
     relativePath?: string;
   }): Promise<ServerBinaryDownloadResult>;
-  deleteBinaryFile(params: { externalId: string; relativePath?: string }): Promise<void>;
+  deleteBinaryFile(params: {
+    externalId: string;
+    relativePath?: string;
+    initiateKind?: DriveDeleteInitiateKind;
+    lastRecoverableCopy?: boolean;
+  }): Promise<void>;
 }
 
 export interface ServerByosBrokerOptions {
@@ -144,6 +156,11 @@ export interface ServerByosBrokerOptions {
   getStage2DriveRepository?: () => WorkspaceDriveRepository | null;
   getDriveIdentityRegistry?: () => DriveIdentityRegistry | null;
   onNeedsReconnect?: (workspaceId: string, reason: string) => Promise<void>;
+  /**
+   * Optional resolver for the workspace's effective Google Drive customer delete policy.
+   * When omitted, falls back strictly to VEYLO_DRIVE_ALLOW_CUSTOMER_DELETE (default false).
+   */
+  checkDeletePolicy?: (workspaceId: string) => Promise<EffectiveDriveDeletePolicy>;
 }
 
 export type Stage1ResolutionErrorCode =
@@ -445,6 +462,7 @@ export function createFullServerCloudByosTransport(params: {
   stage2MemberRootFolderId?: string | null;
   stage2OwnerUid?: string | null;
   stage2DriveRepository?: WorkspaceDriveRepository | null;
+  checkDeletePolicy?: (workspaceId: string) => Promise<EffectiveDriveDeletePolicy>;
 }): ServerCloudByosTransport {
   const rawFetchImpl = params.fetchImpl ?? fetch;
   const canonicalWorkspaceId = extractCanonicalWorkspaceId(params.workspaceId) || params.workspaceId;
@@ -948,12 +966,47 @@ export function createFullServerCloudByosTransport(params: {
       },
       async deleteFile(relPath): Promise<void> {
         const { cleanPath, file } = await lookup(relPath, false);
+        const lower = cleanPath.toLowerCase();
+        if (
+          lower === 'manifest.json' ||
+          lower.endsWith('/manifest.json') ||
+          lower === 'schema.json' ||
+          lower.endsWith('/schema.json') ||
+          lower === 'changes.jsonl' ||
+          lower.endsWith('/changes.jsonl') ||
+          lower.endsWith('.parquet') ||
+          lower.startsWith('snapshots/') ||
+          lower.includes('/snapshots/') ||
+          lower.startsWith('journal/') ||
+          lower.includes('/journal/')
+        ) {
+          const policy = params.checkDeletePolicy
+            ? await params.checkDeletePolicy(canonicalWorkspaceId)
+            : resolveEffectiveDriveDeletePolicy();
+          assertDriveDeleteAllowed({
+            workspaceId: canonicalWorkspaceId,
+            resourceType: classifyDriveResourceType({ relativePath: cleanPath }),
+            resourceId: file?.id ?? cleanPath,
+            operation: 'transport.deleteFile',
+            initiateKind: 'customer',
+            policy,
+          });
+        }
         fileMetaCache.delete(cleanPath);
         if (!file) return;
-        await fetchImpl(
+        const delResp = await fetchImpl(
           `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file.id)}`,
           { method: 'DELETE', headers: { Authorization: `Bearer ${params.accessToken}` } }
         );
+        if (delResp.status === 401) {
+          throw new ByosTransportError('auth_expired', 'Owner Google Drive session expired.');
+        }
+        if (delResp.status === 403) {
+          throw new ByosTransportError('permission_denied', 'Google Drive denied deletion permission.');
+        }
+        if (delResp.status === 429) {
+          throw new ByosTransportError('rate_limited', 'Google Drive rate limit reached.');
+        }
       },
       async uploadBinaryStream(upload): Promise<ServerBinaryUploadResult> {
         const { targetFileName, cleanRelativePath } = parseSafeRelativePath(
@@ -1125,7 +1178,12 @@ export function createFullServerCloudByosTransport(params: {
           contentLength: Number(resp.headers.get('content-length')) || undefined,
         };
       },
-      async deleteBinaryFile({ externalId, relativePath }): Promise<void> {
+      async deleteBinaryFile({
+        externalId,
+        relativePath,
+        initiateKind,
+        lastRecoverableCopy,
+      }): Promise<void> {
         let targetId = externalId;
         let resolvedMemberUid: string | null = null;
         let resolvedCleanPath: string | null = null;
@@ -1168,12 +1226,33 @@ export function createFullServerCloudByosTransport(params: {
             );
           }
         }
+        const policy = params.checkDeletePolicy
+          ? await params.checkDeletePolicy(canonicalWorkspaceId)
+          : resolveEffectiveDriveDeletePolicy();
+        assertDriveDeleteAllowed({
+          workspaceId: canonicalWorkspaceId,
+          resourceType: classifyDriveResourceType({
+            relativePath: resolvedCleanPath ?? relativePath,
+            filename: resolvedCleanPath ?? relativePath,
+          }),
+          resourceId: targetId || resolvedCleanPath || relativePath || null,
+          operation: 'transport.deleteBinaryFile',
+          initiateKind: initiateKind ?? 'customer',
+          policy,
+          lastRecoverableCopy,
+        });
         const resp = await fetchImpl(
           `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(targetId)}`,
           { method: 'DELETE', headers: { Authorization: `Bearer ${params.accessToken}` } }
         );
         if (resp.status === 401) {
           throw new ByosTransportError('auth_expired', 'Owner Google Drive session expired.');
+        }
+        if (resp.status === 403) {
+          throw new ByosTransportError('permission_denied', 'Google Drive denied deletion permission.');
+        }
+        if (resp.status === 429) {
+          throw new ByosTransportError('rate_limited', 'Google Drive rate limit reached.');
         }
         if (!resp.ok && resp.status !== 404) {
           throw new Error(`Google Drive attachment deletion failed (${resp.status}).`);
@@ -1534,6 +1613,7 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
               stage2MemberRootFolderId: adminFolder.memberRootFolderId,
               stage2OwnerUid: adminFolder.userId,
               stage2DriveRepository: stage2Repo,
+              checkDeletePolicy: options.checkDeletePolicy,
             }),
           };
         }
@@ -1553,6 +1633,7 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
           folderRegistry,
           driveAccountEmail: stored.email,
           hierarchyMode: legacyRecord?.hierarchyMode,
+          checkDeletePolicy: options.checkDeletePolicy,
         }),
       };
     }
@@ -2385,6 +2466,22 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
           'Forbidden: only workspace admins or the original uploader can delete this attachment.'
         );
       }
+
+      const policy = options.checkDeletePolicy
+        ? await options.checkDeletePolicy(params.workspaceId)
+        : resolveEffectiveDriveDeletePolicy();
+      assertDriveDeleteAllowed({
+        workspaceId: params.workspaceId,
+        resourceType: classifyDriveResourceType({
+          relativePath: existingLink.relativePath,
+          filename: existingLink.name,
+        }),
+        resourceId: existingLink.externalId || params.attachmentId,
+        actorUid: params.caller.uid,
+        operation: 'deleteBrokeredAttachment',
+        initiateKind: 'customer',
+        policy,
+      });
 
       // Remove remote binary first; 404 is treated idempotently
       await binaryDeleteForTransport(conn.transport, {

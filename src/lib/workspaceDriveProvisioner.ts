@@ -18,6 +18,15 @@ import {
   type WorkspaceMemberRoleKind,
   type WorkspaceSharedDriveFoldersRecord,
 } from './workspaceDriveRepository.ts';
+import {
+  assertDriveDeleteAllowed,
+  classifyDriveHttpStatus,
+  classifyDriveResourceType,
+  type DriveDeleteInitiateKind,
+  type EffectiveDriveDeletePolicy,
+  logDriveProtectionEvent,
+  resolveEffectiveDriveDeletePolicy,
+} from './driveProtectionPolicy.ts';
 
 export const WORKSPACE_ROOT_PARENT_NAME = CANONICAL_ROOT_FOLDER_NAME;
 export const MEMBERS_CONTAINER_NAME = 'Members';
@@ -98,6 +107,11 @@ export interface WorkspaceDriveProvisionerOptions {
    * users/{firebaseUid}, and workspace_drive_files/{driveFileId}.
    */
   identityRegistry?: DriveIdentityRegistry;
+  /**
+   * Optional resolver for the workspace's effective Google Drive customer delete policy.
+   * When omitted, falls back strictly to VEYLO_DRIVE_ALLOW_CUSTOMER_DELETE (default false).
+   */
+  checkDeletePolicy?: (workspaceId: string) => Promise<EffectiveDriveDeletePolicy>;
 }
 
 function escapeDriveQueryValue(val: string): string {
@@ -173,6 +187,8 @@ export const PROVISIONER_COLLECTION_FOLDER_MAP: Readonly<Record<string, string>>
 
 export interface RepairedDriveFolderItem {
   scope:
+    | 'workspace_root'
+    | 'members'
     | 'shared'
     | 'shared_subfolder'
     | 'member'
@@ -331,11 +347,26 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
       }
     );
     if (resp.status === 404) return null;
-    if (resp.status === 401) {
+    const statusKind = classifyDriveHttpStatus(resp.status);
+    if (statusKind === 'auth_expired') {
       throw new WorkspaceDriveAccessError(
         401,
         'DRIVE_RECONNECT_REQUIRED',
         'Google Drive authorization expired or was revoked. Please reconnect Google Drive.'
+      );
+    }
+    if (statusKind === 'permission_denied') {
+      throw new WorkspaceDriveAccessError(
+        403,
+        'DRIVE_PERMISSION_DENIED',
+        `Google Drive permission denied while verifying folder (${resp.status}).`
+      );
+    }
+    if (statusKind === 'rate_limited') {
+      throw new WorkspaceDriveAccessError(
+        429,
+        'DRIVE_RATE_LIMITED',
+        `Google Drive rate limit reached while verifying folder (${resp.status}).`
       );
     }
     if (!resp.ok) {
@@ -377,11 +408,26 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
         headers: { Authorization: `Bearer ${params.accessToken}` },
       }
     );
-    if (resp.status === 401) {
+    const recoveryKind = classifyDriveHttpStatus(resp.status);
+    if (recoveryKind === 'auth_expired') {
       throw new WorkspaceDriveAccessError(
         401,
         'DRIVE_RECONNECT_REQUIRED',
         'Google Drive authorization expired or was revoked. Please reconnect Google Drive.'
+      );
+    }
+    if (recoveryKind === 'permission_denied') {
+      throw new WorkspaceDriveAccessError(
+        403,
+        'DRIVE_PERMISSION_DENIED',
+        `Google Drive permission denied during canonical recovery lookup (${resp.status}).`
+      );
+    }
+    if (recoveryKind === 'rate_limited') {
+      throw new WorkspaceDriveAccessError(
+        429,
+        'DRIVE_RATE_LIMITED',
+        `Google Drive rate limit reached during canonical recovery lookup (${resp.status}).`
       );
     }
     if (!resp.ok) {
@@ -2016,6 +2062,8 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
       isWorkspaceAdmin: boolean;
       driveFileId: string;
       accessToken: string;
+      initiateKind?: DriveDeleteInitiateKind;
+      lastRecoverableCopy?: boolean;
     }): Promise<{ deleted: true; file: WorkspaceDriveFileRecord }> {
       const conn = await repository.getConnection(params.workspaceId);
       if (!conn || (conn.connectionStatus !== 'ready' && conn.connectionStatus !== 'connected')) {
@@ -2059,6 +2107,27 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
       if (!record.isShared && record.ownerUid !== params.authenticatedUserId && !params.isWorkspaceAdmin) {
         throw new WorkspaceDriveAccessError(403, 'CROSS_USER_FILE_FORBIDDEN', 'Forbidden: you cannot delete another member\'s private file.');
       }
+
+      const deletePolicy = options.checkDeletePolicy
+        ? await options.checkDeletePolicy(params.workspaceId)
+        : resolveEffectiveDriveDeletePolicy();
+      const resourceType = classifyDriveResourceType({
+        sourceCategory: record.sourceCategory,
+        subfolderKind: record.subfolderKind,
+        filename: record.originalFilename,
+        isFolder: record.contentType === DRIVE_FOLDER_MIME,
+      });
+      assertDriveDeleteAllowed({
+        workspaceId: params.workspaceId,
+        resourceType,
+        resourceId: record.driveFileId,
+        actorUid: params.authenticatedUserId,
+        operation: 'deleteAuthorizedFile',
+        initiateKind: params.initiateKind ?? 'customer',
+        policy: deletePolicy,
+        lastRecoverableCopy: params.lastRecoverableCopy,
+      });
+
       const resp = await fetchImpl(
         `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(record.driveFileId)}`,
         {
@@ -2068,6 +2137,12 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
       );
       if (resp.status === 401) {
         throw new WorkspaceDriveAccessError(401, 'DRIVE_RECONNECT_REQUIRED', 'Google Drive authorization expired.');
+      }
+      if (resp.status === 403) {
+        throw new WorkspaceDriveAccessError(403, 'DRIVE_PERMISSION_DENIED', 'Google Drive denied deletion permission.');
+      }
+      if (resp.status === 429) {
+        throw new WorkspaceDriveAccessError(429, 'DRIVE_RATE_LIMITED', 'Google Drive rate limit reached.');
       }
       if (!resp.ok && resp.status !== 404) {
         throw new WorkspaceDriveAccessError(502, 'DRIVE_DELETE_FAILED', `Google Drive delete failed (${resp.status}).`);
@@ -2219,6 +2294,25 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
               checkDuplicateNameUnderParent: true,
             });
             if (sharedRoot.repairedFromMissingOrTrashed) {
+              logDriveProtectionEvent('[stage2-drive-folder-missing]', {
+                workspaceId: params.workspaceId,
+                resourceType: 'canonical_folder',
+                resourceId: sharedRoot.previousFolderId ?? null,
+                operation: 'repairWorkspaceFolders',
+                result: 'missing_or_trashed',
+                reason: 'WorkspaceShared folder missing or trashed',
+                recoveryStatus: 'repairing',
+              });
+              logDriveProtectionEvent('[stage2-drive-folder-repaired]', {
+                workspaceId: params.workspaceId,
+                resourceType: 'canonical_folder',
+                previousFolderId: sharedRoot.previousFolderId ?? null,
+                newFolderId: sharedRoot.id,
+                operation: 'repairWorkspaceFolders',
+                result: sharedRoot.recovered ? 'recovered_by_app_properties' : 'recreated',
+                reason: 'WorkspaceShared folder restored under canonical workspace root',
+                recoveryStatus: 'repaired',
+              });
               repairedFolders.push({
                 scope: 'shared',
                 folderName: WORKSPACE_SHARED_CONTAINER_NAME,
@@ -2637,6 +2731,19 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
                       meta.parents.length > 0 &&
                       !meta.parents.includes(fc.expectedParentId))
                   ) {
+                    logDriveProtectionEvent('[stage2-drive-file-missing]', {
+                      workspaceId: params.workspaceId,
+                      resourceType: classifyDriveResourceType({ filename: fc.filename }),
+                      resourceId: fc.fileId,
+                      operation: 'repairWorkspaceFolders',
+                      result: 'missing',
+                      reason: !meta
+                        ? 'file_not_found_404'
+                        : meta.trashed
+                          ? 'file_trashed'
+                          : 'parent_replaced',
+                      recoveryStatus: 'needs_pg_rebuild',
+                    });
                     inaccessibleFiles.push({
                       driveFileId: fc.fileId,
                       filename: fc.filename,

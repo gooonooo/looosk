@@ -385,6 +385,48 @@ export interface RedeemedLicenseResult {
   licenseExpiresAt: string | null;
 }
 
+export interface FirebaseAdminAuthLike {
+  getUser: (uid: string) => Promise<{ customClaims?: Record<string, unknown> | null }>;
+  setCustomUserClaims: (uid: string, customUserClaims: Record<string, unknown> | null) => Promise<void>;
+  revokeRefreshTokens: (uid: string) => Promise<void>;
+}
+
+export interface ExternalAuthoritySyncStepDetails {
+  firestoreSynced: boolean;
+  oldAdminClaimsUpdated?: boolean;
+  newAdminClaimsUpdated?: boolean;
+  oldAdminTokensRevoked?: boolean;
+  newAdminTokensRevoked?: boolean;
+  claimsUpdated?: boolean;
+  tokensRevoked?: boolean;
+  failedStep: 'firestore_sync' | 'custom_claims' | 'revoke_refresh_tokens';
+}
+
+export class ExternalAuthoritySyncError extends BillingHttpError {
+  readonly details: ExternalAuthoritySyncStepDetails;
+  readonly retryable = true;
+
+  constructor(
+    code: string,
+    message: string,
+    details: ExternalAuthoritySyncStepDetails
+  ) {
+    super(503, message, code);
+    this.name = 'ExternalAuthoritySyncError';
+    this.details = details;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
+export interface StaffExternalRevocationResult {
+  ok: true;
+  workspaceId: string;
+  memberUid: string;
+  firestoreRevoked: boolean;
+  claimsUpdated: boolean;
+  tokensRevoked: boolean;
+}
+
 export interface TransferOwnershipResult {
   ok: true;
   workspaceId: string;
@@ -392,6 +434,13 @@ export interface TransferOwnershipResult {
   newOwnerUid: string;
   newOwnerEmail: string;
   newOwnerName: string;
+  firestoreSynced?: boolean;
+  claimsUpdated?: boolean;
+  tokensRevoked?: boolean;
+  oldAdminClaimsUpdated?: boolean;
+  newAdminClaimsUpdated?: boolean;
+  oldAdminTokensRevoked?: boolean;
+  newAdminTokensRevoked?: boolean;
 }
 
 export interface AuthoritativeSeatBreakdown {
@@ -550,6 +599,12 @@ export interface BillingPersistenceStore {
     callerName: string;
     newOwnerUid: string;
   }) => Promise<TransferOwnershipResult>;
+  revokeWorkspaceMemberExternalAccess?: (params: {
+    workspaceId: string;
+    memberUid: string;
+    actorUid: string;
+    reason?: string;
+  }) => Promise<StaffExternalRevocationResult>;
 }
 
 export function getAdminFirestore() {
@@ -995,10 +1050,269 @@ function generateSecureInviteCode(): string {
   return `KST-${suffix}`;
 }
 
+function isAuthUserNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = 'code' in err ? String((err as { code?: unknown }).code || '') : '';
+  return code === 'auth/user-not-found';
+}
+
+export async function reconcileAdminTransferFirebaseAuth(params: {
+  adminAuth: FirebaseAdminAuthLike;
+  workspaceId: string;
+  previousAdminUid: string;
+  newAdminUid: string;
+}): Promise<{
+  oldAdminClaimsUpdated: boolean;
+  newAdminClaimsUpdated: boolean;
+  oldAdminTokensRevoked: boolean;
+  newAdminTokensRevoked: boolean;
+}> {
+  const { adminAuth, workspaceId, previousAdminUid, newAdminUid } = params;
+  let newUserClaims: Record<string, unknown> = {};
+  let oldUserClaims: Record<string, unknown> = {};
+  let newUserExists = true;
+  let oldUserExists = true;
+
+  try {
+    const rec = await adminAuth.getUser(newAdminUid);
+    newUserClaims = { ...((rec?.customClaims || {}) as Record<string, unknown>) };
+  } catch (err) {
+    if (isAuthUserNotFoundError(err)) {
+      newUserExists = false;
+    } else {
+      throw new ExternalAuthoritySyncError(
+        'FIREBASE_USER_LOOKUP_FAILED',
+        `Unable to load Firebase Auth record for new Company Admin: ${redactSecretsForLog(
+          err instanceof Error ? err.message : String(err)
+        )}`,
+        {
+          firestoreSynced: true,
+          oldAdminClaimsUpdated: false,
+          newAdminClaimsUpdated: false,
+          oldAdminTokensRevoked: false,
+          newAdminTokensRevoked: false,
+          claimsUpdated: false,
+          tokensRevoked: false,
+          failedStep: 'custom_claims',
+        }
+      );
+    }
+  }
+
+  try {
+    const rec = await adminAuth.getUser(previousAdminUid);
+    oldUserClaims = { ...((rec?.customClaims || {}) as Record<string, unknown>) };
+  } catch (err) {
+    if (isAuthUserNotFoundError(err)) {
+      oldUserExists = false;
+    } else {
+      throw new ExternalAuthoritySyncError(
+        'FIREBASE_USER_LOOKUP_FAILED',
+        `Unable to load Firebase Auth record for previous Company Admin: ${redactSecretsForLog(
+          err instanceof Error ? err.message : String(err)
+        )}`,
+        {
+          firestoreSynced: true,
+          oldAdminClaimsUpdated: false,
+          newAdminClaimsUpdated: false,
+          oldAdminTokensRevoked: false,
+          newAdminTokensRevoked: false,
+          claimsUpdated: false,
+          tokensRevoked: false,
+          failedStep: 'custom_claims',
+        }
+      );
+    }
+  }
+
+  if (!newUserExists) {
+    throw new ExternalAuthoritySyncError(
+      'FIREBASE_NEW_ADMIN_NOT_FOUND',
+      'New Company Admin Firebase Auth user was not found.',
+      {
+        firestoreSynced: true,
+        oldAdminClaimsUpdated: false,
+        newAdminClaimsUpdated: false,
+        oldAdminTokensRevoked: false,
+        newAdminTokensRevoked: false,
+        claimsUpdated: false,
+        tokensRevoked: false,
+        failedStep: 'custom_claims',
+      }
+    );
+  }
+
+  let newAdminClaimsUpdated = false;
+  let oldAdminClaimsUpdated = !oldUserExists;
+  let newAdminTokensRevoked = false;
+  let oldAdminTokensRevoked = !oldUserExists;
+
+  try {
+    // Preserve ALL unrelated claims including Platform Super Admin (admin: true).
+    await adminAuth.setCustomUserClaims(newAdminUid, {
+      ...newUserClaims,
+      role: 'company_admin',
+      companyId: workspaceId,
+      status: 'active',
+    });
+    newAdminClaimsUpdated = true;
+
+    if (oldUserExists) {
+      await adminAuth.setCustomUserClaims(previousAdminUid, {
+        ...oldUserClaims,
+        role: 'company_staff',
+        companyId: workspaceId,
+        status: 'active',
+      });
+      oldAdminClaimsUpdated = true;
+    }
+  } catch (err) {
+    throw new ExternalAuthoritySyncError(
+      'FIREBASE_CLAIMS_UPDATE_FAILED',
+      `Failed to update Firebase Auth custom claims during ownership transfer: ${redactSecretsForLog(
+        err instanceof Error ? err.message : String(err)
+      )}`,
+      {
+        firestoreSynced: true,
+        oldAdminClaimsUpdated,
+        newAdminClaimsUpdated,
+        oldAdminTokensRevoked,
+        newAdminTokensRevoked,
+        claimsUpdated: oldAdminClaimsUpdated && newAdminClaimsUpdated,
+        tokensRevoked: false,
+        failedStep: 'custom_claims',
+      }
+    );
+  }
+
+  try {
+    await adminAuth.revokeRefreshTokens(newAdminUid);
+    newAdminTokensRevoked = true;
+    if (oldUserExists) {
+      await adminAuth.revokeRefreshTokens(previousAdminUid);
+      oldAdminTokensRevoked = true;
+    }
+  } catch (err) {
+    throw new ExternalAuthoritySyncError(
+      'FIREBASE_TOKEN_REVOCATION_FAILED',
+      `Failed to revoke Firebase Auth refresh tokens during ownership transfer: ${redactSecretsForLog(
+        err instanceof Error ? err.message : String(err)
+      )}`,
+      {
+        firestoreSynced: true,
+        oldAdminClaimsUpdated,
+        newAdminClaimsUpdated,
+        oldAdminTokensRevoked,
+        newAdminTokensRevoked,
+        claimsUpdated: oldAdminClaimsUpdated && newAdminClaimsUpdated,
+        tokensRevoked: oldAdminTokensRevoked && newAdminTokensRevoked,
+        failedStep: 'revoke_refresh_tokens',
+      }
+    );
+  }
+
+  return {
+    oldAdminClaimsUpdated,
+    newAdminClaimsUpdated,
+    oldAdminTokensRevoked,
+    newAdminTokensRevoked,
+  };
+}
+
+export async function revokeWorkspaceStaffFirebaseAuth(params: {
+  adminAuth: FirebaseAdminAuthLike;
+  workspaceId: string;
+  memberUid: string;
+}): Promise<{ claimsUpdated: boolean; tokensRevoked: boolean }> {
+  const { adminAuth, workspaceId, memberUid } = params;
+  let userClaims: Record<string, unknown> = {};
+  let userExists = true;
+
+  try {
+    const rec = await adminAuth.getUser(memberUid);
+    userClaims = { ...((rec?.customClaims || {}) as Record<string, unknown>) };
+  } catch (err) {
+    if (isAuthUserNotFoundError(err)) {
+      userExists = false;
+    } else {
+      throw new ExternalAuthoritySyncError(
+        'FIREBASE_USER_LOOKUP_FAILED',
+        `Unable to load Firebase Auth record for departing staff: ${redactSecretsForLog(
+          err instanceof Error ? err.message : String(err)
+        )}`,
+        {
+          firestoreSynced: true,
+          claimsUpdated: false,
+          tokensRevoked: false,
+          failedStep: 'custom_claims',
+        }
+      );
+    }
+  }
+
+  if (!userExists) {
+    return { claimsUpdated: true, tokensRevoked: true };
+  }
+
+  let claimsUpdated = false;
+  try {
+    // Only mark workspace-scoped status revoked if user's custom claims reference this workspace;
+    // preserve unrelated claims including admin: true and personal account identity.
+    if (userClaims.companyId === workspaceId) {
+      const nextClaims: Record<string, unknown> = {
+        ...userClaims,
+        status: 'revoked',
+      };
+      delete nextClaims.companyId;
+      if (nextClaims.role === 'company_staff' || nextClaims.role === 'company_admin') {
+        delete nextClaims.role;
+      }
+      await adminAuth.setCustomUserClaims(memberUid, nextClaims);
+    }
+    claimsUpdated = true;
+  } catch (err) {
+    throw new ExternalAuthoritySyncError(
+      'FIREBASE_CLAIMS_UPDATE_FAILED',
+      `Failed to clear workspace custom claims for departing staff: ${redactSecretsForLog(
+        err instanceof Error ? err.message : String(err)
+      )}`,
+      {
+        firestoreSynced: true,
+        claimsUpdated: false,
+        tokensRevoked: false,
+        failedStep: 'custom_claims',
+      }
+    );
+  }
+
+  try {
+    await adminAuth.revokeRefreshTokens(memberUid);
+  } catch (err) {
+    throw new ExternalAuthoritySyncError(
+      'FIREBASE_TOKEN_REVOCATION_FAILED',
+      `Failed to revoke Firebase Auth refresh tokens for departing staff: ${redactSecretsForLog(
+        err instanceof Error ? err.message : String(err)
+      )}`,
+      {
+        firestoreSynced: true,
+        claimsUpdated,
+        tokensRevoked: false,
+        failedStep: 'revoke_refresh_tokens',
+      }
+    );
+  }
+
+  return { claimsUpdated: true, tokensRevoked: true };
+}
+
 export function createFirebaseBillingStore(deps?: {
   aiCreditStore?: AiCreditStore;
+  firestore?: FirebaseFirestore.Firestore;
+  firebaseAuth?: FirebaseAdminAuthLike;
 }): BillingPersistenceStore {
   const aiStore = deps?.aiCreditStore ?? createFirestoreAiCreditStore();
+  const resolveFirestore = () => deps?.firestore ?? getAdminFirestore();
+  const resolveFirebaseAuth = (): FirebaseAdminAuthLike => deps?.firebaseAuth ?? getFirebaseAdminAuth();
   return {
     async verifyWorkspaceAdmin(workspaceId, callerUid) {
       try {
@@ -3058,7 +3372,7 @@ export function createFirebaseBillingStore(deps?: {
         if (!newOwnerUid || newOwnerUid === callerUid) {
           throw new BillingHttpError(400, 'Select an active Company Staff member other than yourself.');
         }
-        const db = getAdminFirestore();
+        const db = resolveFirestore();
         const wsRef = db.collection('workspaces').doc(workspaceId);
 
         const txResult = await db.runTransaction(async (tx) => {
@@ -3080,46 +3394,60 @@ export function createFirebaseBillingStore(deps?: {
           ]);
 
           const callerMember = callerMemberSnap.exists ? callerMemberSnap.data() : null;
-          if (callerMember?.role === 'company_staff') {
-            throw new BillingHttpError(403, 'Only the active Company Admin can transfer ownership.');
-          }
-          const isCallerAdminMember =
-            callerMember?.status === 'active' && callerMember?.role === 'company_admin';
-          if (currentOwnerId !== callerUid && !isCallerAdminMember) {
-            throw new BillingHttpError(403, 'Only the current Company Admin can transfer ownership.');
+          const targetMember = targetMemberSnap.exists ? targetMemberSnap.data() : null;
+
+          // Support idempotent replay when a previous attempt already flipped Firestore
+          // to newOwnerUid and only Firebase Auth claims/token revocation needs retry.
+          const alreadyTransferredInFirestore =
+            currentOwnerId === newOwnerUid &&
+            targetMember?.role === 'company_admin' &&
+            targetMember?.status === 'active' &&
+            callerMember?.role === 'company_staff';
+
+          if (!alreadyTransferredInFirestore) {
+            if (callerMember?.role === 'company_staff') {
+              throw new BillingHttpError(403, 'Only the active Company Admin can transfer ownership.');
+            }
+            const isCallerAdminMember =
+              callerMember?.status === 'active' && callerMember?.role === 'company_admin';
+            if (currentOwnerId !== callerUid && !isCallerAdminMember) {
+              throw new BillingHttpError(403, 'Only the current Company Admin can transfer ownership.');
+            }
+
+            if (!targetMemberSnap.exists || !targetMember) {
+              throw new BillingHttpError(400, 'Selected member does not belong to this workspace.');
+            }
+            if (
+              targetMember.role !== 'company_staff' ||
+              targetMember.status !== 'active' ||
+              Boolean(targetMember.revokedAt)
+            ) {
+              throw new BillingHttpError(
+                400,
+                'Target user must be an active Company Staff member of this workspace.'
+              );
+            }
           }
 
-          if (!targetMemberSnap.exists) {
-            throw new BillingHttpError(400, 'Selected member does not belong to this workspace.');
-          }
-          const targetMember = targetMemberSnap.data() || {};
-          if (
-            targetMember.role !== 'company_staff' ||
-            targetMember.status !== 'active' ||
-            Boolean(targetMember.revokedAt)
-          ) {
-            throw new BillingHttpError(
-              400,
-              'Target user must be an active Company Staff member of this workspace.'
-            );
-          }
-
-          const newOwnerEmail = String(targetMember.email || '').trim().slice(0, 200);
+          const safeTargetMember = targetMember || {};
+          const newOwnerEmail = String(safeTargetMember.email || '').trim().slice(0, 200);
           const newOwnerName = String(
-            targetMember.displayName ||
-              targetMember.name ||
+            safeTargetMember.displayName ||
+              safeTargetMember.name ||
               (newOwnerEmail ? newOwnerEmail.split('@')[0] : 'Workspace Owner')
           )
             .trim()
             .slice(0, 120);
 
-          tx.update(wsRef, {
-            ownerId: newOwnerUid,
-            ownerUid: newOwnerUid,
-            ownerEmail: newOwnerEmail,
-            ownerName: newOwnerName,
-            updatedAt: FieldValue.serverTimestamp(),
-          });
+          if (!alreadyTransferredInFirestore) {
+            tx.update(wsRef, {
+              ownerId: newOwnerUid,
+              ownerUid: newOwnerUid,
+              ownerEmail: newOwnerEmail,
+              ownerName: newOwnerName,
+              updatedAt: FieldValue.serverTimestamp(),
+            });
+          }
 
           tx.set(
             targetMemberRef,
@@ -3179,21 +3507,23 @@ export function createFirebaseBillingStore(deps?: {
             { merge: true }
           );
 
-          tx.set(db.collection('master_audit_logs').doc(), {
-            actorUid: callerUid,
-            actorEmail: (callerEmail || String(wsData.ownerEmail || 'owner@veylocrm.com')).slice(0, 200),
-            action: 'OWNERSHIP_TRANSFERRED',
-            targetType: 'workspace',
-            targetId: workspaceId,
-            workspaceId,
-            summary: `Ownership transferred to ${newOwnerName} (${newOwnerEmail})`,
-            metadata: sanitizeAuditMetadata({
-              previousOwnerUid: callerUid,
-              newOwnerUid,
-              newOwnerEmail,
-            }),
-            createdAt: FieldValue.serverTimestamp(),
-          });
+          if (!alreadyTransferredInFirestore) {
+            tx.set(db.collection('master_audit_logs').doc(), {
+              actorUid: callerUid,
+              actorEmail: (callerEmail || String(wsData.ownerEmail || 'owner@veylocrm.com')).slice(0, 200),
+              action: 'OWNERSHIP_TRANSFERRED',
+              targetType: 'workspace',
+              targetId: workspaceId,
+              workspaceId,
+              summary: `Ownership transferred to ${newOwnerName} (${newOwnerEmail})`,
+              metadata: sanitizeAuditMetadata({
+                previousOwnerUid: callerUid,
+                newOwnerUid,
+                newOwnerEmail,
+              }),
+              createdAt: FieldValue.serverTimestamp(),
+            });
+          }
 
           return {
             ok: true as const,
@@ -3202,51 +3532,130 @@ export function createFirebaseBillingStore(deps?: {
             newOwnerUid,
             newOwnerEmail,
             newOwnerName,
+            firestoreSynced: true,
           };
         });
 
-        // Reconcile Auth custom claims & revoke refresh tokens so stale admin/staff privileges expire immediately
-        try {
-          const adminAuth = getFirebaseAdminAuth();
-          const [newUserRec, oldUserRec] = await Promise.all([
-            adminAuth.getUser(newOwnerUid).catch(() => null),
-            adminAuth.getUser(callerUid).catch(() => null),
-          ]);
-          const tasks: Promise<unknown>[] = [];
-          if (newUserRec) {
-            const prevClaims = (newUserRec.customClaims || {}) as Record<string, unknown>;
-            tasks.push(
-              adminAuth.setCustomUserClaims(newOwnerUid, {
-                ...prevClaims,
-                role: 'company_admin',
-                companyId: workspaceId,
-                status: 'active',
-              })
-            );
-            tasks.push(adminAuth.revokeRefreshTokens(newOwnerUid));
-          }
-          if (oldUserRec) {
-            const prevClaims = (oldUserRec.customClaims || {}) as Record<string, unknown>;
-            tasks.push(
-              adminAuth.setCustomUserClaims(callerUid, {
-                ...prevClaims,
-                role: 'company_staff',
-                companyId: workspaceId,
-                status: 'active',
-              })
-            );
-            tasks.push(adminAuth.revokeRefreshTokens(callerUid));
-          }
-          await Promise.allSettled(tasks);
-        } catch (claimErr) {
-          console.warn(
-            '[transferOwnership] Failed to reconcile Auth custom claims:',
-            redactSecretsForLog(claimErr instanceof Error ? claimErr.message : String(claimErr))
-          );
-        }
+        // Reconcile Firebase Auth custom claims & revoke refresh tokens strictly;
+        // any failure here throws ExternalAuthoritySyncError so callers/outbox NEVER treat transfer as complete.
+        const authReconcile = await reconcileAdminTransferFirebaseAuth({
+          adminAuth: resolveFirebaseAuth(),
+          workspaceId,
+          previousAdminUid: callerUid,
+          newAdminUid: newOwnerUid,
+        });
 
-        return txResult;
+        return {
+          ...txResult,
+          firestoreSynced: true,
+          claimsUpdated: authReconcile.oldAdminClaimsUpdated && authReconcile.newAdminClaimsUpdated,
+          tokensRevoked: authReconcile.oldAdminTokensRevoked && authReconcile.newAdminTokensRevoked,
+          ...authReconcile,
+        };
       } catch (err) {
+        if (err instanceof ExternalAuthoritySyncError || err instanceof BillingHttpError) {
+          throw err;
+        }
+        mapAdminSdkError(err);
+      }
+    },
+
+    async revokeWorkspaceMemberExternalAccess({
+      workspaceId,
+      memberUid,
+      actorUid,
+      reason,
+    }) {
+      try {
+        const db = resolveFirestore();
+        const wsRef = db.collection('workspaces').doc(workspaceId);
+        const memberRef = wsRef.collection('members').doc(memberUid);
+        const userMembershipRef = db.collection('user_memberships').doc(memberUid);
+
+        await db.runTransaction(async (tx) => {
+          const [wsSnap, memberSnap, userMemSnap] = await Promise.all([
+            tx.get(wsRef),
+            tx.get(memberRef),
+            tx.get(userMembershipRef),
+          ]);
+          const wsData = wsSnap.exists ? wsSnap.data() || {} : null;
+          if (wsData && (wsData.ownerId === memberUid || wsData.ownerUid === memberUid)) {
+            throw new BillingHttpError(
+              409,
+              'Cannot revoke the active Company Admin without transferring ownership first.'
+            );
+          }
+          const memberData = memberSnap.exists ? memberSnap.data() || {} : null;
+          if (memberData?.role === 'company_admin') {
+            throw new BillingHttpError(
+              409,
+              'Cannot revoke the active Company Admin without transferring ownership first.'
+            );
+          }
+
+          if (wsSnap.exists || memberSnap.exists) {
+            tx.set(
+              memberRef,
+              {
+                uid: memberUid,
+                workspaceId,
+                companyId: workspaceId,
+                role: 'company_staff',
+                status: 'revoked',
+                seatAccessState: 'revoked',
+                revokedAt: memberData?.revokedAt ?? FieldValue.serverTimestamp(),
+                revokedByUid: memberData?.revokedByUid ?? actorUid,
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+              { merge: true }
+            );
+          }
+
+          const umData = userMemSnap.exists ? userMemSnap.data() || {} : null;
+          if (umData && (umData.workspaceId === workspaceId || umData.companyId === workspaceId)) {
+            tx.set(
+              userMembershipRef,
+              {
+                status: 'revoked',
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+              { merge: true }
+            );
+          }
+
+          tx.set(db.collection('master_audit_logs').doc(), {
+            actorUid,
+            action: 'STAFF_ACCESS_REVOKED',
+            targetType: 'member',
+            targetId: memberUid,
+            workspaceId,
+            summary: `Revoked company workspace access for staff member ${memberUid}`,
+            metadata: sanitizeAuditMetadata({
+              departingStaffUid: memberUid,
+              reason: (reason || '').slice(0, 120),
+            }),
+            createdAt: FieldValue.serverTimestamp(),
+          });
+        });
+
+        const authResult = await revokeWorkspaceStaffFirebaseAuth({
+          adminAuth: resolveFirebaseAuth(),
+          workspaceId,
+          memberUid,
+        });
+
+        return {
+          ok: true,
+          workspaceId,
+          memberUid,
+          firestoreRevoked: true,
+          claimsUpdated: authResult.claimsUpdated,
+          tokensRevoked: authResult.tokensRevoked,
+        };
+      } catch (err) {
+        if (err instanceof ExternalAuthoritySyncError || err instanceof BillingHttpError) {
+          throw err;
+        }
         mapAdminSdkError(err);
       }
     },

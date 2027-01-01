@@ -102,8 +102,12 @@ export function validateWebhookUrlSyntax(rawUrl: string): string {
 
 export async function validateWebhookUrlWithDns(
   rawUrl: string,
-  dnsLookup: (host: string) => Promise<Array<{ address: string; family: number }>> = (host) =>
-    dns.lookup(host, { all: true })
+  dnsLookup: (host: string) => Promise<Array<{ address: string; family: number }>> = (host) => {
+    const d = (dns as any).default || dns;
+    const fn = d?.lookup || (dns as any).lookup;
+    if (typeof fn === 'function') return fn(host, { all: true });
+    throw new Error('DNS lookup unavailable');
+  }
 ): Promise<string> {
   const safeUrl = validateWebhookUrlSyntax(rawUrl);
   const parsed = new URL(safeUrl);

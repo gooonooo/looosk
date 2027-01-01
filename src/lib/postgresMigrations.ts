@@ -525,6 +525,350 @@ export const POSTGRES_SYNC_MIGRATIONS: readonly PostgresMigrationDefinition[] = 
         WHERE COALESCE(drive_sync_status, 'pending') <> 'synced'`,
     ],
   },
+  {
+    version: 12,
+    name: '012_workspace_ownership_invites_and_handover',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS workspace_accounts (
+        uid TEXT PRIMARY KEY,
+        email TEXT NOT NULL,
+        display_name TEXT NOT NULL DEFAULT '',
+        account_type TEXT NOT NULL DEFAULT 'personal' CHECK (account_type IN ('personal', 'company_member', 'company_admin')),
+        active_workspace_id TEXT,
+        email_verified BOOLEAN NOT NULL DEFAULT FALSE,
+        is_platform_super_admin BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE TABLE IF NOT EXISTS workspace_records (
+        workspace_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        company_admin_uid TEXT NOT NULL,
+        plan_key TEXT NOT NULL DEFAULT 'unactivated',
+        subscription_status TEXT NOT NULL DEFAULT 'unactivated' CHECK (subscription_status IN ('unactivated', 'active', 'past_due', 'suspended', 'expired')),
+        seat_limit INTEGER NOT NULL DEFAULT 0 CHECK (seat_limit >= 0),
+        origin_payment_id TEXT,
+        created_from_purchase BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_ws_records_origin_payment
+        ON workspace_records (origin_payment_id)
+        WHERE origin_payment_id IS NOT NULL`,
+      `CREATE TABLE IF NOT EXISTS workspace_memberships (
+        workspace_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        role TEXT NOT NULL CHECK (role IN ('company_admin', 'company_staff')),
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended', 'revoked')),
+        email TEXT NOT NULL DEFAULT '',
+        display_name TEXT NOT NULL DEFAULT '',
+        invited_by_uid TEXT,
+        invite_id TEXT,
+        joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        revoked_at TIMESTAMPTZ,
+        revoked_by_uid TEXT,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (workspace_id, user_id)
+      )`,
+      // Database-enforced invariant: at most ONE active Company Admin per workspace.
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_ws_memberships_single_active_admin
+        ON workspace_memberships (workspace_id)
+        WHERE role = 'company_admin' AND status = 'active'`,
+      `CREATE INDEX IF NOT EXISTS idx_ws_memberships_user
+        ON workspace_memberships (user_id, status)`,
+      `CREATE TABLE IF NOT EXISTS workspace_processed_payments (
+        payment_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        purchaser_uid TEXT NOT NULL,
+        plan_key TEXT NOT NULL,
+        seat_limit INTEGER NOT NULL CHECK (seat_limit >= 0),
+        status TEXT NOT NULL CHECK (status IN ('succeeded', 'failed', 'pending')),
+        processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE TABLE IF NOT EXISTS workspace_invite_codes (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        code_hash TEXT NOT NULL UNIQUE,
+        code_prefix TEXT NOT NULL DEFAULT '',
+        bound_email TEXT,
+        assigned_role TEXT NOT NULL DEFAULT 'company_staff' CHECK (assigned_role = 'company_staff'),
+        max_uses INTEGER NOT NULL DEFAULT 1 CHECK (max_uses >= 1 AND max_uses <= 500),
+        used_count INTEGER NOT NULL DEFAULT 0 CHECK (used_count >= 0 AND used_count <= max_uses),
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'exhausted', 'revoked', 'expired')),
+        created_by_uid TEXT NOT NULL,
+        expires_at TIMESTAMPTZ NOT NULL,
+        revoked_at TIMESTAMPTZ,
+        revoked_by_uid TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_ws_invite_codes_ws_status
+        ON workspace_invite_codes (workspace_id, status)`,
+      `CREATE TABLE IF NOT EXISTS workspace_invite_redemptions (
+        invite_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        redeemed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (invite_id, user_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS workspace_admin_transfers (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        previous_admin_uid TEXT NOT NULL,
+        proposed_admin_uid TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN (
+          'initiated',
+          'drive_readiness_checked',
+          'pg_transferred',
+          'firestore_sync_pending',
+          'completed',
+          'failed_recoverable',
+          'cancelled',
+          'expired'
+        )),
+        confirm_token_hash TEXT,
+        confirm_token_expires_at TIMESTAMPTZ,
+        confirm_token_used_at TIMESTAMPTZ,
+        idempotency_key TEXT,
+        drive_type TEXT NOT NULL DEFAULT 'unknown' CHECK (drive_type IN ('my_drive', 'shared_drive', 'disconnected', 'unknown')),
+        drive_readiness_status TEXT NOT NULL DEFAULT 'pending' CHECK (drive_readiness_status IN ('pending', 'ready', 'requires_oauth', 'requires_manual_sharing', 'blocked')),
+        oauth_reauthorization_required BOOLEAN NOT NULL DEFAULT FALSE,
+        firestore_sync_status TEXT NOT NULL DEFAULT 'pending' CHECK (firestore_sync_status IN ('pending', 'synced', 'failed_retryable', 'not_configured')),
+        initiated_by_uid TEXT NOT NULL,
+        confirmed_at TIMESTAMPTZ,
+        completed_at TIMESTAMPTZ,
+        failure_code TEXT,
+        failure_detail TEXT,
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CHECK (previous_admin_uid <> proposed_admin_uid)
+      )`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_ws_admin_transfers_active
+        ON workspace_admin_transfers (workspace_id)
+        WHERE status IN ('initiated', 'drive_readiness_checked', 'pg_transferred', 'firestore_sync_pending', 'failed_recoverable')`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_ws_admin_transfers_idempotency
+        ON workspace_admin_transfers (workspace_id, idempotency_key)
+        WHERE idempotency_key IS NOT NULL`,
+      `CREATE TABLE IF NOT EXISTS workspace_drive_handover_migrations (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        handover_kind TEXT NOT NULL CHECK (handover_kind IN ('admin_transfer', 'staff_departure')),
+        source_owner_uid TEXT NOT NULL,
+        destination_owner_uid TEXT NOT NULL,
+        drive_type TEXT NOT NULL CHECK (drive_type IN ('my_drive_personal', 'my_drive_workspace', 'shared_drive', 'unknown')),
+        status TEXT NOT NULL CHECK (status IN (
+          'initiated',
+          'source_authorization_pending',
+          'destination_authorization_pending',
+          'inventory_in_progress',
+          'ownership_transfer_in_progress',
+          'copy_in_progress',
+          'verification_in_progress',
+          'cutover_ready',
+          'destination_activated',
+          'old_connection_retirement_pending',
+          'completed',
+          'failed_recoverable'
+        )),
+        source_root_folder_id TEXT,
+        destination_root_folder_id TEXT,
+        source_google_account TEXT,
+        destination_google_account TEXT,
+        estimated_size_bytes BIGINT NOT NULL DEFAULT 0,
+        total_discovered_folders INTEGER NOT NULL DEFAULT 0,
+        total_discovered_files INTEGER NOT NULL DEFAULT 0,
+        ownership_transfers_requested INTEGER NOT NULL DEFAULT 0,
+        ownership_transfers_accepted INTEGER NOT NULL DEFAULT 0,
+        files_copied INTEGER NOT NULL DEFAULT 0,
+        files_verified INTEGER NOT NULL DEFAULT 0,
+        files_skipped INTEGER NOT NULL DEFAULT 0,
+        files_failed INTEGER NOT NULL DEFAULT 0,
+        inventory_watermark_seq BIGINT NOT NULL DEFAULT 0,
+        checkpoint_cursor TEXT,
+        last_error_code TEXT,
+        last_error_message TEXT,
+        idempotency_key TEXT,
+        started_by_uid TEXT NOT NULL,
+        activated_at TIMESTAMPTZ,
+        completed_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_ws_drive_handover_active
+        ON workspace_drive_handover_migrations (workspace_id, handover_kind, source_owner_uid)
+        WHERE status NOT IN ('completed', 'failed_recoverable')`,
+      `CREATE TABLE IF NOT EXISTS workspace_drive_handover_items (
+        migration_id TEXT NOT NULL,
+        source_drive_id TEXT NOT NULL,
+        destination_drive_id TEXT,
+        source_parent_id TEXT,
+        destination_parent_id TEXT,
+        item_kind TEXT NOT NULL CHECK (item_kind IN ('folder', 'file')),
+        mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+        size_bytes BIGINT NOT NULL DEFAULT 0,
+        source_sha256 TEXT,
+        destination_sha256 TEXT,
+        transfer_strategy TEXT NOT NULL CHECK (transfer_strategy IN ('preserve_shared_drive', 'ownership_transfer', 'copy_stream', 'skip')),
+        status TEXT NOT NULL CHECK (status IN (
+          'pending',
+          'ownership_requested',
+          'ownership_accepted',
+          'copied',
+          'verified',
+          'skipped',
+          'failed'
+        )),
+        skip_reason TEXT,
+        error_code TEXT,
+        error_message TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (migration_id, source_drive_id)
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_ws_drive_handover_items_status
+        ON workspace_drive_handover_items (migration_id, status)`,
+      `CREATE TABLE IF NOT EXISTS workspace_ownership_audit_events (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        transfer_id TEXT,
+        actor_uid TEXT NOT NULL,
+        previous_admin_uid TEXT,
+        new_admin_uid TEXT,
+        operation TEXT NOT NULL,
+        result TEXT NOT NULL CHECK (result IN ('allowed', 'succeeded', 'blocked', 'failed', 'pending')),
+        failure_code TEXT,
+        details_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_ws_ownership_audit_ws_created
+        ON workspace_ownership_audit_events (workspace_id, created_at DESC)`,
+    ],
+  },
+  {
+    version: 13,
+    name: 'admin_transfer_and_authority_outbox_v1',
+    statements: [
+      `ALTER TABLE workspace_admin_transfers
+         ADD COLUMN IF NOT EXISTS firestore_synced BOOLEAN NOT NULL DEFAULT FALSE`,
+      `ALTER TABLE workspace_admin_transfers
+         ADD COLUMN IF NOT EXISTS old_admin_claims_updated BOOLEAN NOT NULL DEFAULT FALSE`,
+      `ALTER TABLE workspace_admin_transfers
+         ADD COLUMN IF NOT EXISTS new_admin_claims_updated BOOLEAN NOT NULL DEFAULT FALSE`,
+      `ALTER TABLE workspace_admin_transfers
+         ADD COLUMN IF NOT EXISTS old_admin_tokens_revoked BOOLEAN NOT NULL DEFAULT FALSE`,
+      `ALTER TABLE workspace_admin_transfers
+         ADD COLUMN IF NOT EXISTS new_admin_tokens_revoked BOOLEAN NOT NULL DEFAULT FALSE`,
+      `ALTER TABLE workspace_admin_transfers
+         ADD COLUMN IF NOT EXISTS next_retry_at TIMESTAMPTZ`,
+      `ALTER TABLE workspace_admin_transfers
+         ADD COLUMN IF NOT EXISTS last_attempt_at TIMESTAMPTZ`,
+      `ALTER TABLE workspace_admin_transfers
+         ADD COLUMN IF NOT EXISTS lease_owner TEXT`,
+      `ALTER TABLE workspace_admin_transfers
+         ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ`,
+      `CREATE TABLE IF NOT EXISTS workspace_authority_outbox (
+        id TEXT PRIMARY KEY,
+        operation_type TEXT NOT NULL CHECK (operation_type IN ('admin_transfer_sync', 'staff_departure_revoke')),
+        workspace_id TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        actor_uid TEXT NOT NULL,
+        target_uid TEXT NOT NULL,
+        payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'processing', 'completed', 'failed_permanent')),
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 8,
+        next_retry_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        last_attempt_at TIMESTAMPTZ,
+        lease_owner TEXT,
+        lease_expires_at TIMESTAMPTZ,
+        firestore_synced BOOLEAN NOT NULL DEFAULT FALSE,
+        claims_updated BOOLEAN NOT NULL DEFAULT FALSE,
+        tokens_revoked BOOLEAN NOT NULL DEFAULT FALSE,
+        last_error_code TEXT,
+        last_error_message TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        completed_at TIMESTAMPTZ
+      )`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_ws_authority_outbox_op_entity
+        ON workspace_authority_outbox (operation_type, workspace_id, entity_id)`,
+      `CREATE INDEX IF NOT EXISTS idx_ws_authority_outbox_due
+        ON workspace_authority_outbox (status, next_retry_at)
+        WHERE status IN ('pending', 'processing')`,
+      `CREATE TABLE IF NOT EXISTS workspace_staff_departures (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        departing_staff_uid TEXT NOT NULL,
+        actor_uid TEXT NOT NULL,
+        reason TEXT,
+        seat_released BOOLEAN NOT NULL DEFAULT FALSE,
+        pg_revoked BOOLEAN NOT NULL DEFAULT TRUE,
+        firestore_revoked BOOLEAN NOT NULL DEFAULT FALSE,
+        tokens_revoked BOOLEAN NOT NULL DEFAULT FALSE,
+        sync_status TEXT NOT NULL CHECK (sync_status IN ('completed', 'sync_pending', 'failed_recoverable')),
+        outbox_id TEXT,
+        handover_migration_id TEXT,
+        failure_code TEXT,
+        failure_detail TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        completed_at TIMESTAMPTZ
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_ws_staff_departures_ws_uid
+        ON workspace_staff_departures (workspace_id, departing_staff_uid, created_at DESC)`,
+    ],
+  },
+  {
+    version: 14,
+    name: 'drive_handover_real_execution_v1',
+    statements: [
+      `ALTER TABLE workspace_drive_handover_migrations
+         ADD COLUMN IF NOT EXISTS source_token_ref TEXT`,
+      `ALTER TABLE workspace_drive_handover_migrations
+         ADD COLUMN IF NOT EXISTS destination_token_ref TEXT`,
+      `ALTER TABLE workspace_drive_handover_migrations
+         ADD COLUMN IF NOT EXISTS source_authorized_at TIMESTAMPTZ`,
+      `ALTER TABLE workspace_drive_handover_migrations
+         ADD COLUMN IF NOT EXISTS destination_authorized_at TIMESTAMPTZ`,
+      `ALTER TABLE workspace_drive_handover_migrations
+         ADD COLUMN IF NOT EXISTS shared_drive_id TEXT`,
+      `ALTER TABLE workspace_drive_handover_migrations
+         ADD COLUMN IF NOT EXISTS pending_folder_queue_json JSONB NOT NULL DEFAULT '[]'::jsonb`,
+      `ALTER TABLE workspace_drive_handover_migrations
+         ADD COLUMN IF NOT EXISTS lease_owner TEXT`,
+      `ALTER TABLE workspace_drive_handover_migrations
+         ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ`,
+      `ALTER TABLE workspace_drive_handover_items
+         ADD COLUMN IF NOT EXISTS source_name TEXT NOT NULL DEFAULT ''`,
+      `ALTER TABLE workspace_drive_handover_items
+         ADD COLUMN IF NOT EXISTS is_shortcut BOOLEAN NOT NULL DEFAULT FALSE`,
+      `ALTER TABLE workspace_drive_handover_items
+         ADD COLUMN IF NOT EXISTS shortcut_target_id TEXT`,
+      `ALTER TABLE workspace_drive_handover_items
+         ADD COLUMN IF NOT EXISTS owned_by_me BOOLEAN NOT NULL DEFAULT FALSE`,
+      `ALTER TABLE workspace_drive_handover_items
+         ADD COLUMN IF NOT EXISTS can_copy BOOLEAN NOT NULL DEFAULT TRUE`,
+      `ALTER TABLE workspace_drive_handover_items
+         ADD COLUMN IF NOT EXISTS drive_owner_email TEXT`,
+      `ALTER TABLE workspace_drive_handover_items
+         ADD COLUMN IF NOT EXISTS md5_checksum TEXT`,
+      `ALTER TABLE workspace_drive_handover_items
+         ADD COLUMN IF NOT EXISTS resumable_session_uri TEXT`,
+      `ALTER TABLE workspace_drive_handover_items
+         ADD COLUMN IF NOT EXISTS bytes_transferred BIGINT NOT NULL DEFAULT 0`,
+      `ALTER TABLE workspace_drive_handover_items
+         ADD COLUMN IF NOT EXISTS verification_details_json JSONB NOT NULL DEFAULT '{}'::jsonb`,
+      `ALTER TABLE workspace_drive_handover_items
+         ADD COLUMN IF NOT EXISTS verified_at TIMESTAMPTZ`,
+      `ALTER TABLE oauth_pending_states
+         ADD COLUMN IF NOT EXISTS purpose TEXT NOT NULL DEFAULT 'workspace_connect'`,
+      `ALTER TABLE oauth_pending_states
+         ADD COLUMN IF NOT EXISTS handover_migration_id TEXT`,
+      `ALTER TABLE oauth_pending_states
+         ADD COLUMN IF NOT EXISTS handover_role TEXT`,
+    ],
+  },
 ];
 
 export async function runPostgresSyncMigrations(
@@ -627,6 +971,18 @@ export const REQUIRED_SYNC_TABLES = [
   'workspace_drive_restoration_tasks',
   'oauth_pending_states',
   'drive_pull_audits',
+  'workspace_accounts',
+  'workspace_records',
+  'workspace_memberships',
+  'workspace_processed_payments',
+  'workspace_invite_codes',
+  'workspace_invite_redemptions',
+  'workspace_admin_transfers',
+  'workspace_drive_handover_migrations',
+  'workspace_drive_handover_items',
+  'workspace_ownership_audit_events',
+  'workspace_authority_outbox',
+  'workspace_staff_departures',
 ] as const;
 
 export interface PostgresMigrationStatus {

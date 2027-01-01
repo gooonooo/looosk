@@ -35,6 +35,12 @@ import type {
   InaccessibleDriveFileItem,
   RepairedDriveFolderItem,
 } from './workspaceDriveProvisioner.ts';
+import {
+  classifyDriveHttpStatus,
+  classifyDriveResourceType,
+  type DriveHttpErrorKind,
+  logDriveProtectionEvent,
+} from './driveProtectionPolicy.ts';
 
 export const STAGE2_SYNC_SCHEMA_VERSION = 1;
 export const STAGE2_MAX_PREVIOUS_SNAPSHOTS = 10;
@@ -544,15 +550,37 @@ class Stage2CorruptJournalError extends Error {
   }
 }
 
+export class Stage2DriveHttpError extends Error {
+  readonly status: number;
+  readonly kind: DriveHttpErrorKind;
+
+  constructor(status: number, kind: DriveHttpErrorKind, message: string) {
+    super(message);
+    this.name = 'Stage2DriveHttpError';
+    this.status = status;
+    this.kind = kind;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
 function classifyStage2DriveError(err: unknown): {
   message: string;
   isAuth: boolean;
   isPermanent: boolean;
 } {
   const message = redactSecretsForLog(err instanceof Error ? err.message : String(err));
-  const isAuth = err instanceof Stage2DriveAuthError || /\b401\b|invalid_grant|revoked|token expired/i.test(message);
+  const isAuth =
+    err instanceof Stage2DriveAuthError ||
+    (err instanceof Stage2DriveHttpError && err.kind === 'auth_expired') ||
+    /\b401\b|invalid_grant|revoked|token expired/i.test(message);
   if (isAuth) {
     return { message, isAuth: true, isPermanent: false };
+  }
+  if (err instanceof Stage2DriveHttpError && err.kind === 'rate_limited') {
+    return { message, isAuth: false, isPermanent: false };
+  }
+  if (err instanceof Stage2DriveHttpError && err.kind === 'permission_denied') {
+    return { message, isAuth: false, isPermanent: true };
   }
   const isPermanent =
     err instanceof DriveFolderRepairError ||
@@ -800,13 +828,32 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
       { headers: { Authorization: `Bearer ${accessToken}` } }
     );
     if (resp.status === 404) return null;
-    if (resp.status === 401) {
+    const statusKind = classifyDriveHttpStatus(resp.status);
+    if (statusKind === 'auth_expired') {
       throw new Stage2DriveAuthError(
         'Google Drive authorization expired or was revoked. Please reconnect Google Drive.'
       );
     }
+    if (statusKind === 'permission_denied') {
+      throw new Stage2DriveHttpError(
+        resp.status,
+        'permission_denied',
+        `Google Drive permission denied during metadata lookup (${resp.status}).`
+      );
+    }
+    if (statusKind === 'rate_limited') {
+      throw new Stage2DriveHttpError(
+        resp.status,
+        'rate_limited',
+        `Google Drive rate limit reached during metadata lookup (${resp.status}).`
+      );
+    }
     if (!resp.ok) {
-      throw new Error(`Google Drive metadata lookup failed (${resp.status}).`);
+      throw new Stage2DriveHttpError(
+        resp.status,
+        statusKind,
+        `Google Drive metadata lookup failed (${resp.status}).`
+      );
     }
     return (await resp.json()) as DriveApiNode;
   };
@@ -1867,23 +1914,42 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
           };
         };
 
-        // 0a. Fail-closed workspace root verification (never silently create a second Veylo CRM root!)
+        // 0a. Fail-closed workspace root verification (never silently create a second Veylo CRM root!),
+        // with automatic child recovery when only workspaceRootFolderId or membersFolderId is 404/trashed.
+        let activeConn = conn;
         try {
-          if (!conn.rootFolderId) {
+          if (!activeConn.rootFolderId) {
+            logDriveProtectionEvent('[stage2-drive-folder-missing]', {
+              workspaceId,
+              resourceType: 'canonical_folder',
+              operation: 'syncWorkspaceNow.verifyRoot',
+              result: 'missing',
+              reason: 'root_folder_id_unbound',
+              recoveryStatus: 'manual_repair_required',
+            });
             throw new DriveFolderRepairError(
               'DRIVE_FOLDER_REPAIR_REQUIRED',
               'Workspace Veylo CRM root folder ID is not bound in PostgreSQL.'
             );
           }
-          const rootMeta = await driveGetMeta(accessToken, conn.rootFolderId);
+          const rootMeta = await driveGetMeta(accessToken, activeConn.rootFolderId);
           if (!rootMeta || rootMeta.trashed || rootMeta.mimeType !== DRIVE_FOLDER_MIME) {
+            logDriveProtectionEvent('[stage2-drive-folder-missing]', {
+              workspaceId,
+              resourceType: 'canonical_folder',
+              resourceId: activeConn.rootFolderId,
+              operation: 'syncWorkspaceNow.verifyRoot',
+              result: !rootMeta ? 'missing_404' : 'trashed_or_invalid',
+              reason: 'canonical_root_missing_or_trashed',
+              recoveryStatus: 'manual_repair_required',
+            });
             throw new DriveFolderRepairError(
               'DRIVE_FOLDER_REPAIR_REQUIRED',
-              `Workspace canonical root folder (${conn.rootFolderId}) is missing, trashed, or no longer a folder.`,
-              { folderId: conn.rootFolderId }
+              `Workspace canonical root folder (${activeConn.rootFolderId}) is missing, trashed, or no longer a folder.`,
+              { folderId: activeConn.rootFolderId }
             );
           }
-          const isFlatRootLayout = !conn.workspaceRootFolderId || conn.workspaceRootFolderId === conn.rootFolderId;
+          const isFlatRootLayout = !activeConn.workspaceRootFolderId || activeConn.workspaceRootFolderId === activeConn.rootFolderId;
           if (
             isFlatRootLayout &&
             rootMeta.appProperties?.veyloWorkspaceId &&
@@ -1891,43 +1957,156 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
           ) {
             throw new DriveFolderRepairError(
               'DRIVE_FOLDER_REPAIR_REQUIRED',
-              `Workspace canonical root folder (${conn.rootFolderId}) belongs to a different workspace (${rootMeta.appProperties.veyloWorkspaceId}).`,
-              { folderId: conn.rootFolderId }
+              `Workspace canonical root folder (${activeConn.rootFolderId}) belongs to a different workspace (${rootMeta.appProperties.veyloWorkspaceId}).`,
+              { folderId: activeConn.rootFolderId }
             );
           }
-          if (conn.workspaceRootFolderId && conn.workspaceRootFolderId !== conn.rootFolderId) {
-            const wsMeta = await driveGetMeta(accessToken, conn.workspaceRootFolderId);
-            if (
+          let workspaceContainerReplaced = false;
+          let nextWorkspaceRootFolderId = activeConn.workspaceRootFolderId;
+          let nextMembersFolderId = activeConn.membersFolderId;
+          let connChanged = false;
+
+          if (activeConn.workspaceRootFolderId && activeConn.workspaceRootFolderId !== activeConn.rootFolderId) {
+            const wsMeta = await driveGetMeta(accessToken, activeConn.workspaceRootFolderId);
+            const wsInvalid =
               !wsMeta ||
               wsMeta.trashed ||
               wsMeta.mimeType !== DRIVE_FOLDER_MIME ||
               (Array.isArray(wsMeta.parents) &&
                 wsMeta.parents.length > 0 &&
-                !wsMeta.parents.includes(conn.rootFolderId))
-            ) {
-              throw new DriveFolderRepairError(
-                'DRIVE_FOLDER_REPAIR_REQUIRED',
-                `Workspace container folder (${conn.workspaceRootFolderId}) is missing, trashed, or outside the canonical Veylo CRM root.`,
-                { folderId: conn.workspaceRootFolderId }
-              );
+                !wsMeta.parents.includes(activeConn.rootFolderId));
+            if (wsInvalid) {
+              logDriveProtectionEvent('[stage2-drive-folder-missing]', {
+                workspaceId,
+                resourceType: 'workspace_folder',
+                resourceId: activeConn.workspaceRootFolderId,
+                operation: 'syncWorkspaceNow.verifyWorkspaceContainer',
+                result: !wsMeta ? 'missing_404' : wsMeta.trashed ? 'trashed' : 'parent_mismatch',
+                reason: 'workspace_container_missing_or_trashed',
+                recoveryStatus: 'repairing',
+              });
+              const repairedWs = await ensureCanonicalSubfolder({
+                accessToken,
+                storedFolderId: activeConn.workspaceRootFolderId,
+                name: `Workspace_${workspaceId}`,
+                parentId: activeConn.rootFolderId,
+                appProps: {
+                  veyloWorkspaceId: workspaceId,
+                  veyloNodeKey: `workspace:${workspaceId}:root`,
+                },
+                nodeLabel: `workspace:${workspaceId}:root`,
+                allowMissingOrTrashedRepair: true,
+                checkDuplicateNameUnderParent: true,
+              });
+              nextWorkspaceRootFolderId = repairedWs.id;
+              workspaceContainerReplaced = repairedWs.repairedFromMissingOrTrashed;
+              connChanged = connChanged || repairedWs.id !== activeConn.workspaceRootFolderId;
+              if (repairedWs.repairedFromMissingOrTrashed) {
+                if (repairedWs.previousFolderId) replacedFolderIds.add(repairedWs.previousFolderId);
+                repairedFolders.push({
+                  scope: 'workspace_root',
+                  folderName: `Workspace_${workspaceId}`,
+                  previousFolderId: repairedWs.previousFolderId,
+                  newFolderId: repairedWs.id,
+                  parentFolderId: activeConn.rootFolderId,
+                  action: repairedWs.recovered ? 'recovered_by_app_properties' : 'recreated',
+                });
+                logDriveProtectionEvent('[stage2-drive-folder-repaired]', {
+                  workspaceId,
+                  resourceType: 'workspace_folder',
+                  previousFolderId: repairedWs.previousFolderId,
+                  newFolderId: repairedWs.id,
+                  operation: 'syncWorkspaceNow.repairWorkspaceContainer',
+                  result: repairedWs.recovered ? 'recovered_by_app_properties' : 'recreated',
+                  reason: 'canonical_workspace_container_restored',
+                  recoveryStatus: 'repaired',
+                });
+              }
             }
           }
-          if (conn.membersFolderId && conn.membersFolderId !== conn.rootFolderId) {
-            const expectedMembersParent = conn.workspaceRootFolderId || conn.rootFolderId;
-            const memMeta = await driveGetMeta(accessToken, conn.membersFolderId);
-            if (
+
+          if (nextMembersFolderId && nextMembersFolderId !== activeConn.rootFolderId) {
+            const expectedMembersParent = nextWorkspaceRootFolderId || activeConn.rootFolderId;
+            const memMeta = await driveGetMeta(accessToken, nextMembersFolderId);
+            const memInvalid =
               !memMeta ||
               memMeta.trashed ||
               memMeta.mimeType !== DRIVE_FOLDER_MIME ||
               (Array.isArray(memMeta.parents) &&
                 memMeta.parents.length > 0 &&
-                !memMeta.parents.includes(expectedMembersParent))
-            ) {
-              throw new DriveFolderRepairError(
-                'DRIVE_FOLDER_REPAIR_REQUIRED',
-                `Workspace Members folder (${conn.membersFolderId}) is missing, trashed, or outside its expected workspace parent.`,
-                { folderId: conn.membersFolderId }
-              );
+                !memMeta.parents.includes(expectedMembersParent));
+            if (memInvalid || workspaceContainerReplaced) {
+              logDriveProtectionEvent('[stage2-drive-folder-missing]', {
+                workspaceId,
+                resourceType: 'member_folder',
+                resourceId: nextMembersFolderId,
+                operation: 'syncWorkspaceNow.verifyMembersContainer',
+                result: !memMeta ? 'missing_404' : memMeta.trashed ? 'trashed' : 'parent_replaced',
+                reason: 'members_container_missing_or_trashed',
+                recoveryStatus: 'repairing',
+              });
+              const repairedMem = await ensureCanonicalSubfolder({
+                accessToken,
+                storedFolderId: nextMembersFolderId,
+                name: 'Members',
+                parentId: expectedMembersParent,
+                appProps: {
+                  veyloWorkspaceId: workspaceId,
+                  veyloNodeKey: `workspace:${workspaceId}:members`,
+                },
+                nodeLabel: `workspace:${workspaceId}:members`,
+                allowMissingOrTrashedRepair: true,
+                parentWasReplaced: workspaceContainerReplaced,
+                checkDuplicateNameUnderParent: true,
+              });
+              connChanged = connChanged || repairedMem.id !== nextMembersFolderId;
+              nextMembersFolderId = repairedMem.id;
+              if (repairedMem.repairedFromMissingOrTrashed) {
+                if (repairedMem.previousFolderId) replacedFolderIds.add(repairedMem.previousFolderId);
+                repairedFolders.push({
+                  scope: 'members',
+                  folderName: 'Members',
+                  previousFolderId: repairedMem.previousFolderId,
+                  newFolderId: repairedMem.id,
+                  parentFolderId: expectedMembersParent,
+                  action: repairedMem.recovered ? 'recovered_by_app_properties' : 'recreated',
+                });
+                logDriveProtectionEvent('[stage2-drive-folder-repaired]', {
+                  workspaceId,
+                  resourceType: 'member_folder',
+                  previousFolderId: repairedMem.previousFolderId,
+                  newFolderId: repairedMem.id,
+                  operation: 'syncWorkspaceNow.repairMembersContainer',
+                  result: repairedMem.recovered ? 'recovered_by_app_properties' : 'recreated',
+                  reason: 'canonical_members_container_restored',
+                  recoveryStatus: 'repaired',
+                });
+              }
+            }
+          }
+
+          if (connChanged) {
+            activeConn = await options.repository.upsertConnection({
+              workspaceId,
+              rootFolderId: activeConn.rootFolderId,
+              workspaceRootFolderId: nextWorkspaceRootFolderId,
+              membersFolderId: nextMembersFolderId,
+              connectionStatus: activeConn.connectionStatus,
+              googleAccountId: activeConn.googleAccountId,
+              encryptedRefreshTokenReference: activeConn.encryptedRefreshTokenReference,
+              connectedByUserId: activeConn.connectedByUserId,
+              lastError: activeConn.lastError,
+              connectedAt: activeConn.connectedAt,
+              verifiedAt: new Date(nowMs()),
+            });
+            if (options.identityRegistry) {
+              await options.identityRegistry.recordWorkspaceDriveIdentity({
+                workspaceId,
+                rootFolderId: activeConn.rootFolderId!,
+                workspaceFolderId: activeConn.workspaceRootFolderId || activeConn.rootFolderId!,
+                membersFolderId: activeConn.membersFolderId || activeConn.rootFolderId!,
+                allowReplace: true,
+              });
             }
           }
         } catch (rootErr) {
@@ -1935,11 +2114,13 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
             rootErr instanceof DriveFolderRepairError ||
             rootErr instanceof DriveIdentityError ||
             rootErr instanceof Stage2DriveAuthError ||
+            (rootErr instanceof Stage2DriveHttpError &&
+              (rootErr.kind === 'permission_denied' || rootErr.kind === 'auth_expired')) ||
             (rootErr && typeof rootErr === 'object' && 'status' in rootErr && [401, 403, 404, 409, 422].includes(Number((rootErr as any).status)))
           ) {
             return handleWorkspaceLevelFailure(rootErr);
           }
-          // Transient network error (e.g. 503): fall through to let collection loop record failure in failedCollections
+          // Transient network/rate-limit error (e.g. 429/503): fall through to let collection loop record retryable failure
         }
 
         const safeFolderSeg = (v: string) =>
@@ -1966,7 +2147,7 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
             });
           }
 
-          const expectedMemberParent = conn.membersFolderId || conn.rootFolderId!;
+          const expectedMemberParent = activeConn.membersFolderId || activeConn.rootFolderId!;
           const rolePrefix = member.memberRole === 'company_admin' ? 'Admin' : 'Staff';
           const memberDisplayName = `${rolePrefix}_${safeFolderSeg(member.userId)}`;
 
@@ -1996,6 +2177,25 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
               newFolderId: memberRootRes.id,
               parentFolderId: expectedMemberParent,
               action: memberRootRes.recovered ? 'recovered_by_app_properties' : 'recreated',
+            });
+            logDriveProtectionEvent('[stage2-drive-folder-missing]', {
+              workspaceId,
+              resourceType: 'member_folder',
+              resourceId: memberRootRes.previousFolderId,
+              operation: 'ensureMemberRootAndCrmPath',
+              result: 'missing_or_trashed',
+              reason: 'member_root_folder_missing_or_trashed',
+              recoveryStatus: 'repairing',
+            });
+            logDriveProtectionEvent('[stage2-drive-folder-repaired]', {
+              workspaceId,
+              resourceType: 'member_folder',
+              previousFolderId: memberRootRes.previousFolderId,
+              newFolderId: memberRootRes.id,
+              operation: 'ensureMemberRootAndCrmPath',
+              result: memberRootRes.recovered ? 'recovered_by_app_properties' : 'recreated',
+              reason: 'member_root_folder_restored',
+              recoveryStatus: 'repaired',
             });
           }
 
@@ -2376,6 +2576,24 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
                       !meta.parents.includes(fc.expectedParentId))
                   ) {
                     needsBaseline = true;
+                    logDriveProtectionEvent('[stage2-drive-file-missing]', {
+                      workspaceId,
+                      resourceType: classifyDriveResourceType({ filename: fc.filename }),
+                      resourceId: fc.fileId,
+                      operation: 'syncWorkspaceNow.verifyFiles',
+                      result: !meta ? 'missing_404' : meta.trashed ? 'trashed' : 'parent_replaced',
+                      reason: `${mod}/${fc.filename} missing or inaccessible`,
+                      recoveryStatus: 'scheduled_rebuild_from_pg',
+                    });
+                    logDriveProtectionEvent('[stage2-drive-recovery]', {
+                      workspaceId,
+                      resourceType: classifyDriveResourceType({ filename: fc.filename }),
+                      resourceId: fc.fileId,
+                      operation: 'syncWorkspaceNow.scheduleBaselineRebuild',
+                      result: 'triggered',
+                      reason: `Rebuilding ${mod}/${fc.filename} from verified PostgreSQL records`,
+                      recoveryStatus: 'rebuilding',
+                    });
                     pushInaccessibleFile({
                       driveFileId: fc.fileId,
                       filename: fc.filename,

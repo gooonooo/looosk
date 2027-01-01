@@ -50,14 +50,25 @@ function isWorkspaceSnapshotFilename(name: string): boolean {
 
 function isProtectedByosPath(pathOrName: string): boolean {
   const clean = String(pathOrName || '').replace(/^\/+/, '');
+  const lower = clean.toLowerCase();
   return (
     isWorkspaceSnapshotFilename(clean) ||
-    clean === 'manifest.json' ||
-    clean.startsWith('collections/') ||
-    clean.startsWith('_journal/') ||
-    clean.startsWith('meta/') ||
-    clean === 'team-hub-001.json' ||
-    clean === 'team-settings.json'
+    lower === 'manifest.json' ||
+    lower.endsWith('/manifest.json') ||
+    lower === 'schema.json' ||
+    lower.endsWith('/schema.json') ||
+    lower === 'changes.jsonl' ||
+    lower.endsWith('/changes.jsonl') ||
+    lower.endsWith('.parquet') ||
+    lower.startsWith('snapshots/') ||
+    lower.includes('/snapshots/') ||
+    lower.startsWith('journal/') ||
+    lower.includes('/journal/') ||
+    lower.startsWith('collections/') ||
+    lower.startsWith('_journal/') ||
+    lower.startsWith('meta/') ||
+    lower === 'team-hub-001.json' ||
+    lower === 'team-settings.json'
   );
 }
 

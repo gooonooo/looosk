@@ -31,6 +31,7 @@ export type ByosTransportErrorCode =
   | 'conflict'
   | 'auth_expired'
   | 'read_only'
+  | 'permission_denied'
   | 'quota_exceeded'
   | 'rate_limited'
   | 'not_found'

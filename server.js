@@ -6,7 +6,7 @@ import { rateLimit, ipKeyGenerator } from "express-rate-limit";
 import { z as z4 } from "zod";
 import { FieldValue as FieldValue6 } from "firebase-admin/firestore";
 import nodemailer from "nodemailer";
-import crypto31 from "node:crypto";
+import crypto38 from "node:crypto";
 import fs11 from "node:fs/promises";
 import net4 from "node:net";
 import dns3 from "node:dns/promises";
@@ -2042,6 +2042,8 @@ function mapDecodedClaimsToCaller(decoded) {
   if (!uid || !email) return null;
   const rawRole = decoded.role;
   const claimRole = rawRole === "master_admin" || rawRole === "admin_staff" || rawRole === "company_admin" || rawRole === "company_staff" ? rawRole : void 0;
+  const rawAuthTime = decoded.auth_time;
+  const authTime = typeof rawAuthTime === "number" && Number.isFinite(rawAuthTime) && rawAuthTime > 0 ? Math.floor(rawAuthTime) : void 0;
   return {
     uid,
     email,
@@ -2050,7 +2052,8 @@ function mapDecodedClaimsToCaller(decoded) {
     admin: decoded.admin === true,
     role: decoded.admin === true ? "master_admin" : claimRole,
     companyId: typeof decoded.companyId === "string" ? decoded.companyId : void 0,
-    status: typeof decoded.status === "string" ? decoded.status : void 0
+    status: typeof decoded.status === "string" ? decoded.status : void 0,
+    ...authTime !== void 0 ? { authTime } : {}
   };
 }
 async function verifyFirebaseIdTokenWithAdmin(idToken, options = {}) {
@@ -9351,8 +9354,11 @@ function createOAuthPendingStateStore(options) {
             code_verifier,
             redirect_uri,
             opener_origin,
-            expires_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz)`,
+            expires_at,
+            purpose,
+            handover_migration_id,
+            handover_role
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $9, $10, $11)`,
           [
             stateHash,
             record.provider,
@@ -9361,7 +9367,10 @@ function createOAuthPendingStateStore(options) {
             record.codeVerifier,
             record.redirectUri,
             record.openerOrigin,
-            expiresAtIso
+            expiresAtIso,
+            record.purpose ?? "workspace_connect",
+            record.handoverMigrationId ?? null,
+            record.handoverRole ?? null
           ]
         );
         void postgresExecutor.query(`DELETE FROM oauth_pending_states WHERE expires_at < NOW() - INTERVAL '1 hour'`).catch(() => void 0);
@@ -9378,7 +9387,8 @@ function createOAuthPendingStateStore(options) {
            WHERE state_hash = $1
              AND consumed_at IS NULL
              AND expires_at > NOW()
-           RETURNING provider, uid, workspace_id, code_verifier, redirect_uri, opener_origin, expires_at`,
+           RETURNING provider, uid, workspace_id, code_verifier, redirect_uri, opener_origin, expires_at,
+                     purpose, handover_migration_id, handover_role`,
           [stateHash]
         );
         const row = res.rows[0];
@@ -9390,7 +9400,10 @@ function createOAuthPendingStateStore(options) {
           codeVerifier: String(row.code_verifier),
           redirectUri: String(row.redirect_uri),
           openerOrigin: String(row.opener_origin),
-          expiresAtMs: row.expires_at instanceof Date ? row.expires_at.getTime() : Date.parse(String(row.expires_at))
+          expiresAtMs: row.expires_at instanceof Date ? row.expires_at.getTime() : Date.parse(String(row.expires_at)),
+          purpose: row.purpose ? String(row.purpose) : "workspace_connect",
+          handoverMigrationId: row.handover_migration_id ? String(row.handover_migration_id) : void 0,
+          handoverRole: row.handover_role ? String(row.handover_role) : void 0
         };
       }
     };
@@ -13247,6 +13260,15 @@ async function syncDodoProductPrices(params) {
     return { syncedCount: 0, skippedCount: 0, failedCount: 1 };
   }
 }
+var ExternalAuthoritySyncError = class extends BillingHttpError {
+  constructor(code, message, details) {
+    super(503, message, code);
+    this.retryable = true;
+    this.name = "ExternalAuthoritySyncError";
+    this.details = details;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+};
 function computeAuthoritativeSeatBreakdown(params) {
   const now = params.now ?? /* @__PURE__ */ new Date();
   const activeStaffCount = Math.max(0, Math.floor(params.activeStaffCount || 0));
@@ -13620,8 +13642,232 @@ function generateSecureInviteCode() {
   const suffix = Array.from(bytes, (b) => alphabet[b % alphabet.length]).join("");
   return `KST-${suffix}`;
 }
+function isAuthUserNotFoundError(err) {
+  if (!err || typeof err !== "object") return false;
+  const code = "code" in err ? String(err.code || "") : "";
+  return code === "auth/user-not-found";
+}
+async function reconcileAdminTransferFirebaseAuth(params) {
+  const { adminAuth, workspaceId, previousAdminUid, newAdminUid } = params;
+  let newUserClaims = {};
+  let oldUserClaims = {};
+  let newUserExists = true;
+  let oldUserExists = true;
+  try {
+    const rec = await adminAuth.getUser(newAdminUid);
+    newUserClaims = { ...rec?.customClaims || {} };
+  } catch (err) {
+    if (isAuthUserNotFoundError(err)) {
+      newUserExists = false;
+    } else {
+      throw new ExternalAuthoritySyncError(
+        "FIREBASE_USER_LOOKUP_FAILED",
+        `Unable to load Firebase Auth record for new Company Admin: ${redactSecretsForLog(
+          err instanceof Error ? err.message : String(err)
+        )}`,
+        {
+          firestoreSynced: true,
+          oldAdminClaimsUpdated: false,
+          newAdminClaimsUpdated: false,
+          oldAdminTokensRevoked: false,
+          newAdminTokensRevoked: false,
+          claimsUpdated: false,
+          tokensRevoked: false,
+          failedStep: "custom_claims"
+        }
+      );
+    }
+  }
+  try {
+    const rec = await adminAuth.getUser(previousAdminUid);
+    oldUserClaims = { ...rec?.customClaims || {} };
+  } catch (err) {
+    if (isAuthUserNotFoundError(err)) {
+      oldUserExists = false;
+    } else {
+      throw new ExternalAuthoritySyncError(
+        "FIREBASE_USER_LOOKUP_FAILED",
+        `Unable to load Firebase Auth record for previous Company Admin: ${redactSecretsForLog(
+          err instanceof Error ? err.message : String(err)
+        )}`,
+        {
+          firestoreSynced: true,
+          oldAdminClaimsUpdated: false,
+          newAdminClaimsUpdated: false,
+          oldAdminTokensRevoked: false,
+          newAdminTokensRevoked: false,
+          claimsUpdated: false,
+          tokensRevoked: false,
+          failedStep: "custom_claims"
+        }
+      );
+    }
+  }
+  if (!newUserExists) {
+    throw new ExternalAuthoritySyncError(
+      "FIREBASE_NEW_ADMIN_NOT_FOUND",
+      "New Company Admin Firebase Auth user was not found.",
+      {
+        firestoreSynced: true,
+        oldAdminClaimsUpdated: false,
+        newAdminClaimsUpdated: false,
+        oldAdminTokensRevoked: false,
+        newAdminTokensRevoked: false,
+        claimsUpdated: false,
+        tokensRevoked: false,
+        failedStep: "custom_claims"
+      }
+    );
+  }
+  let newAdminClaimsUpdated = false;
+  let oldAdminClaimsUpdated = !oldUserExists;
+  let newAdminTokensRevoked = false;
+  let oldAdminTokensRevoked = !oldUserExists;
+  try {
+    await adminAuth.setCustomUserClaims(newAdminUid, {
+      ...newUserClaims,
+      role: "company_admin",
+      companyId: workspaceId,
+      status: "active"
+    });
+    newAdminClaimsUpdated = true;
+    if (oldUserExists) {
+      await adminAuth.setCustomUserClaims(previousAdminUid, {
+        ...oldUserClaims,
+        role: "company_staff",
+        companyId: workspaceId,
+        status: "active"
+      });
+      oldAdminClaimsUpdated = true;
+    }
+  } catch (err) {
+    throw new ExternalAuthoritySyncError(
+      "FIREBASE_CLAIMS_UPDATE_FAILED",
+      `Failed to update Firebase Auth custom claims during ownership transfer: ${redactSecretsForLog(
+        err instanceof Error ? err.message : String(err)
+      )}`,
+      {
+        firestoreSynced: true,
+        oldAdminClaimsUpdated,
+        newAdminClaimsUpdated,
+        oldAdminTokensRevoked,
+        newAdminTokensRevoked,
+        claimsUpdated: oldAdminClaimsUpdated && newAdminClaimsUpdated,
+        tokensRevoked: false,
+        failedStep: "custom_claims"
+      }
+    );
+  }
+  try {
+    await adminAuth.revokeRefreshTokens(newAdminUid);
+    newAdminTokensRevoked = true;
+    if (oldUserExists) {
+      await adminAuth.revokeRefreshTokens(previousAdminUid);
+      oldAdminTokensRevoked = true;
+    }
+  } catch (err) {
+    throw new ExternalAuthoritySyncError(
+      "FIREBASE_TOKEN_REVOCATION_FAILED",
+      `Failed to revoke Firebase Auth refresh tokens during ownership transfer: ${redactSecretsForLog(
+        err instanceof Error ? err.message : String(err)
+      )}`,
+      {
+        firestoreSynced: true,
+        oldAdminClaimsUpdated,
+        newAdminClaimsUpdated,
+        oldAdminTokensRevoked,
+        newAdminTokensRevoked,
+        claimsUpdated: oldAdminClaimsUpdated && newAdminClaimsUpdated,
+        tokensRevoked: oldAdminTokensRevoked && newAdminTokensRevoked,
+        failedStep: "revoke_refresh_tokens"
+      }
+    );
+  }
+  return {
+    oldAdminClaimsUpdated,
+    newAdminClaimsUpdated,
+    oldAdminTokensRevoked,
+    newAdminTokensRevoked
+  };
+}
+async function revokeWorkspaceStaffFirebaseAuth(params) {
+  const { adminAuth, workspaceId, memberUid } = params;
+  let userClaims = {};
+  let userExists = true;
+  try {
+    const rec = await adminAuth.getUser(memberUid);
+    userClaims = { ...rec?.customClaims || {} };
+  } catch (err) {
+    if (isAuthUserNotFoundError(err)) {
+      userExists = false;
+    } else {
+      throw new ExternalAuthoritySyncError(
+        "FIREBASE_USER_LOOKUP_FAILED",
+        `Unable to load Firebase Auth record for departing staff: ${redactSecretsForLog(
+          err instanceof Error ? err.message : String(err)
+        )}`,
+        {
+          firestoreSynced: true,
+          claimsUpdated: false,
+          tokensRevoked: false,
+          failedStep: "custom_claims"
+        }
+      );
+    }
+  }
+  if (!userExists) {
+    return { claimsUpdated: true, tokensRevoked: true };
+  }
+  let claimsUpdated = false;
+  try {
+    if (userClaims.companyId === workspaceId) {
+      const nextClaims = {
+        ...userClaims,
+        status: "revoked"
+      };
+      delete nextClaims.companyId;
+      if (nextClaims.role === "company_staff" || nextClaims.role === "company_admin") {
+        delete nextClaims.role;
+      }
+      await adminAuth.setCustomUserClaims(memberUid, nextClaims);
+    }
+    claimsUpdated = true;
+  } catch (err) {
+    throw new ExternalAuthoritySyncError(
+      "FIREBASE_CLAIMS_UPDATE_FAILED",
+      `Failed to clear workspace custom claims for departing staff: ${redactSecretsForLog(
+        err instanceof Error ? err.message : String(err)
+      )}`,
+      {
+        firestoreSynced: true,
+        claimsUpdated: false,
+        tokensRevoked: false,
+        failedStep: "custom_claims"
+      }
+    );
+  }
+  try {
+    await adminAuth.revokeRefreshTokens(memberUid);
+  } catch (err) {
+    throw new ExternalAuthoritySyncError(
+      "FIREBASE_TOKEN_REVOCATION_FAILED",
+      `Failed to revoke Firebase Auth refresh tokens for departing staff: ${redactSecretsForLog(
+        err instanceof Error ? err.message : String(err)
+      )}`,
+      {
+        firestoreSynced: true,
+        claimsUpdated,
+        tokensRevoked: false,
+        failedStep: "revoke_refresh_tokens"
+      }
+    );
+  }
+  return { claimsUpdated: true, tokensRevoked: true };
+}
 function createFirebaseBillingStore(deps) {
   const aiStore = deps?.aiCreditStore ?? createFirestoreAiCreditStore();
+  const resolveFirestore = () => deps?.firestore ?? getAdminFirestore();
+  const resolveFirebaseAuth = () => deps?.firebaseAuth ?? getFirebaseAdminAuth();
   return {
     async verifyWorkspaceAdmin(workspaceId, callerUid) {
       try {
@@ -15385,7 +15631,7 @@ function createFirebaseBillingStore(deps) {
         if (!newOwnerUid || newOwnerUid === callerUid) {
           throw new BillingHttpError(400, "Select an active Company Staff member other than yourself.");
         }
-        const db2 = getAdminFirestore();
+        const db2 = resolveFirestore();
         const wsRef = db2.collection("workspaces").doc(workspaceId);
         const txResult = await db2.runTransaction(async (tx) => {
           const wsSnap = await tx.get(wsRef);
@@ -15404,34 +15650,40 @@ function createFirebaseBillingStore(deps) {
             tx.get(targetMemberRef)
           ]);
           const callerMember = callerMemberSnap.exists ? callerMemberSnap.data() : null;
-          if (callerMember?.role === "company_staff") {
-            throw new BillingHttpError(403, "Only the active Company Admin can transfer ownership.");
+          const targetMember = targetMemberSnap.exists ? targetMemberSnap.data() : null;
+          const alreadyTransferredInFirestore = currentOwnerId === newOwnerUid && targetMember?.role === "company_admin" && targetMember?.status === "active" && callerMember?.role === "company_staff";
+          if (!alreadyTransferredInFirestore) {
+            if (callerMember?.role === "company_staff") {
+              throw new BillingHttpError(403, "Only the active Company Admin can transfer ownership.");
+            }
+            const isCallerAdminMember = callerMember?.status === "active" && callerMember?.role === "company_admin";
+            if (currentOwnerId !== callerUid && !isCallerAdminMember) {
+              throw new BillingHttpError(403, "Only the current Company Admin can transfer ownership.");
+            }
+            if (!targetMemberSnap.exists || !targetMember) {
+              throw new BillingHttpError(400, "Selected member does not belong to this workspace.");
+            }
+            if (targetMember.role !== "company_staff" || targetMember.status !== "active" || Boolean(targetMember.revokedAt)) {
+              throw new BillingHttpError(
+                400,
+                "Target user must be an active Company Staff member of this workspace."
+              );
+            }
           }
-          const isCallerAdminMember = callerMember?.status === "active" && callerMember?.role === "company_admin";
-          if (currentOwnerId !== callerUid && !isCallerAdminMember) {
-            throw new BillingHttpError(403, "Only the current Company Admin can transfer ownership.");
-          }
-          if (!targetMemberSnap.exists) {
-            throw new BillingHttpError(400, "Selected member does not belong to this workspace.");
-          }
-          const targetMember = targetMemberSnap.data() || {};
-          if (targetMember.role !== "company_staff" || targetMember.status !== "active" || Boolean(targetMember.revokedAt)) {
-            throw new BillingHttpError(
-              400,
-              "Target user must be an active Company Staff member of this workspace."
-            );
-          }
-          const newOwnerEmail = String(targetMember.email || "").trim().slice(0, 200);
+          const safeTargetMember = targetMember || {};
+          const newOwnerEmail = String(safeTargetMember.email || "").trim().slice(0, 200);
           const newOwnerName = String(
-            targetMember.displayName || targetMember.name || (newOwnerEmail ? newOwnerEmail.split("@")[0] : "Workspace Owner")
+            safeTargetMember.displayName || safeTargetMember.name || (newOwnerEmail ? newOwnerEmail.split("@")[0] : "Workspace Owner")
           ).trim().slice(0, 120);
-          tx.update(wsRef, {
-            ownerId: newOwnerUid,
-            ownerUid: newOwnerUid,
-            ownerEmail: newOwnerEmail,
-            ownerName: newOwnerName,
-            updatedAt: FieldValue2.serverTimestamp()
-          });
+          if (!alreadyTransferredInFirestore) {
+            tx.update(wsRef, {
+              ownerId: newOwnerUid,
+              ownerUid: newOwnerUid,
+              ownerEmail: newOwnerEmail,
+              ownerName: newOwnerName,
+              updatedAt: FieldValue2.serverTimestamp()
+            });
+          }
           tx.set(
             targetMemberRef,
             {
@@ -15486,70 +15738,143 @@ function createFirebaseBillingStore(deps) {
             },
             { merge: true }
           );
-          tx.set(db2.collection("master_audit_logs").doc(), {
-            actorUid: callerUid,
-            actorEmail: (callerEmail || String(wsData.ownerEmail || "owner@veylocrm.com")).slice(0, 200),
-            action: "OWNERSHIP_TRANSFERRED",
-            targetType: "workspace",
-            targetId: workspaceId,
-            workspaceId,
-            summary: `Ownership transferred to ${newOwnerName} (${newOwnerEmail})`,
-            metadata: sanitizeAuditMetadata({
-              previousOwnerUid: callerUid,
-              newOwnerUid,
-              newOwnerEmail
-            }),
-            createdAt: FieldValue2.serverTimestamp()
-          });
+          if (!alreadyTransferredInFirestore) {
+            tx.set(db2.collection("master_audit_logs").doc(), {
+              actorUid: callerUid,
+              actorEmail: (callerEmail || String(wsData.ownerEmail || "owner@veylocrm.com")).slice(0, 200),
+              action: "OWNERSHIP_TRANSFERRED",
+              targetType: "workspace",
+              targetId: workspaceId,
+              workspaceId,
+              summary: `Ownership transferred to ${newOwnerName} (${newOwnerEmail})`,
+              metadata: sanitizeAuditMetadata({
+                previousOwnerUid: callerUid,
+                newOwnerUid,
+                newOwnerEmail
+              }),
+              createdAt: FieldValue2.serverTimestamp()
+            });
+          }
           return {
             ok: true,
             workspaceId,
             previousOwnerUid: callerUid,
             newOwnerUid,
             newOwnerEmail,
-            newOwnerName
+            newOwnerName,
+            firestoreSynced: true
           };
         });
-        try {
-          const adminAuth = getFirebaseAdminAuth();
-          const [newUserRec, oldUserRec] = await Promise.all([
-            adminAuth.getUser(newOwnerUid).catch(() => null),
-            adminAuth.getUser(callerUid).catch(() => null)
-          ]);
-          const tasks = [];
-          if (newUserRec) {
-            const prevClaims = newUserRec.customClaims || {};
-            tasks.push(
-              adminAuth.setCustomUserClaims(newOwnerUid, {
-                ...prevClaims,
-                role: "company_admin",
-                companyId: workspaceId,
-                status: "active"
-              })
-            );
-            tasks.push(adminAuth.revokeRefreshTokens(newOwnerUid));
-          }
-          if (oldUserRec) {
-            const prevClaims = oldUserRec.customClaims || {};
-            tasks.push(
-              adminAuth.setCustomUserClaims(callerUid, {
-                ...prevClaims,
-                role: "company_staff",
-                companyId: workspaceId,
-                status: "active"
-              })
-            );
-            tasks.push(adminAuth.revokeRefreshTokens(callerUid));
-          }
-          await Promise.allSettled(tasks);
-        } catch (claimErr) {
-          console.warn(
-            "[transferOwnership] Failed to reconcile Auth custom claims:",
-            redactSecretsForLog(claimErr instanceof Error ? claimErr.message : String(claimErr))
-          );
-        }
-        return txResult;
+        const authReconcile = await reconcileAdminTransferFirebaseAuth({
+          adminAuth: resolveFirebaseAuth(),
+          workspaceId,
+          previousAdminUid: callerUid,
+          newAdminUid: newOwnerUid
+        });
+        return {
+          ...txResult,
+          firestoreSynced: true,
+          claimsUpdated: authReconcile.oldAdminClaimsUpdated && authReconcile.newAdminClaimsUpdated,
+          tokensRevoked: authReconcile.oldAdminTokensRevoked && authReconcile.newAdminTokensRevoked,
+          ...authReconcile
+        };
       } catch (err) {
+        if (err instanceof ExternalAuthoritySyncError || err instanceof BillingHttpError) {
+          throw err;
+        }
+        mapAdminSdkError(err);
+      }
+    },
+    async revokeWorkspaceMemberExternalAccess({
+      workspaceId,
+      memberUid,
+      actorUid,
+      reason
+    }) {
+      try {
+        const db2 = resolveFirestore();
+        const wsRef = db2.collection("workspaces").doc(workspaceId);
+        const memberRef = wsRef.collection("members").doc(memberUid);
+        const userMembershipRef = db2.collection("user_memberships").doc(memberUid);
+        await db2.runTransaction(async (tx) => {
+          const [wsSnap, memberSnap, userMemSnap] = await Promise.all([
+            tx.get(wsRef),
+            tx.get(memberRef),
+            tx.get(userMembershipRef)
+          ]);
+          const wsData = wsSnap.exists ? wsSnap.data() || {} : null;
+          if (wsData && (wsData.ownerId === memberUid || wsData.ownerUid === memberUid)) {
+            throw new BillingHttpError(
+              409,
+              "Cannot revoke the active Company Admin without transferring ownership first."
+            );
+          }
+          const memberData = memberSnap.exists ? memberSnap.data() || {} : null;
+          if (memberData?.role === "company_admin") {
+            throw new BillingHttpError(
+              409,
+              "Cannot revoke the active Company Admin without transferring ownership first."
+            );
+          }
+          if (wsSnap.exists || memberSnap.exists) {
+            tx.set(
+              memberRef,
+              {
+                uid: memberUid,
+                workspaceId,
+                companyId: workspaceId,
+                role: "company_staff",
+                status: "revoked",
+                seatAccessState: "revoked",
+                revokedAt: memberData?.revokedAt ?? FieldValue2.serverTimestamp(),
+                revokedByUid: memberData?.revokedByUid ?? actorUid,
+                updatedAt: FieldValue2.serverTimestamp()
+              },
+              { merge: true }
+            );
+          }
+          const umData = userMemSnap.exists ? userMemSnap.data() || {} : null;
+          if (umData && (umData.workspaceId === workspaceId || umData.companyId === workspaceId)) {
+            tx.set(
+              userMembershipRef,
+              {
+                status: "revoked",
+                updatedAt: FieldValue2.serverTimestamp()
+              },
+              { merge: true }
+            );
+          }
+          tx.set(db2.collection("master_audit_logs").doc(), {
+            actorUid,
+            action: "STAFF_ACCESS_REVOKED",
+            targetType: "member",
+            targetId: memberUid,
+            workspaceId,
+            summary: `Revoked company workspace access for staff member ${memberUid}`,
+            metadata: sanitizeAuditMetadata({
+              departingStaffUid: memberUid,
+              reason: (reason || "").slice(0, 120)
+            }),
+            createdAt: FieldValue2.serverTimestamp()
+          });
+        });
+        const authResult = await revokeWorkspaceStaffFirebaseAuth({
+          adminAuth: resolveFirebaseAuth(),
+          workspaceId,
+          memberUid
+        });
+        return {
+          ok: true,
+          workspaceId,
+          memberUid,
+          firestoreRevoked: true,
+          claimsUpdated: authResult.claimsUpdated,
+          tokensRevoked: authResult.tokensRevoked
+        };
+      } catch (err) {
+        if (err instanceof ExternalAuthoritySyncError || err instanceof BillingHttpError) {
+          throw err;
+        }
         mapAdminSdkError(err);
       }
     }
@@ -18439,6 +18764,307 @@ function createFirestoreHandoverStore(opts = {}) {
       }
     }
   };
+}
+
+// src/lib/driveProtectionPolicy.ts
+var DRIVE_ALLOW_CUSTOMER_DELETE_ENV_KEY = "VEYLO_DRIVE_ALLOW_CUSTOMER_DELETE";
+var DRIVE_PROTECTION_EXPLANATION = "When disabled, Veylo protects canonical CRM storage files and folders from deletion through the application. Your Google Drive account owner may still have the ability to delete their own files directly in Google Drive.";
+var PROTECTED_DRIVE_RESOURCE_TYPES = [
+  "contacts",
+  "companies",
+  "deals",
+  "activities",
+  "tasks",
+  "quotes",
+  "bills",
+  "crmHistory",
+  "documents",
+  "attachments",
+  "imports",
+  "exports",
+  "shared_documents",
+  "shared_files",
+  "parquet_snapshot",
+  "manifest",
+  "jsonl_journal",
+  "schema",
+  "canonical_folder",
+  "workspace_folder",
+  "member_folder",
+  "crm_folder"
+];
+function logDriveProtectionEvent(tag, payload) {
+  const safeEntry = {
+    workspaceId: String(payload.workspaceId || "").slice(0, 128),
+    resourceType: String(payload.resourceType || "unknown").slice(0, 80),
+    operation: String(payload.operation || "unknown").slice(0, 80),
+    result: String(payload.result || "unknown").slice(0, 80),
+    reason: String(payload.reason || "unspecified").slice(0, 300),
+    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+    recoveryStatus: String(payload.recoveryStatus || "not_applicable").slice(0, 80),
+    ...payload.resourceId ? { resourceId: String(payload.resourceId).slice(0, 200) } : {},
+    ...payload.previousFolderId ? { previousFolderId: String(payload.previousFolderId).slice(0, 200) } : {},
+    ...payload.newFolderId ? { newFolderId: String(payload.newFolderId).slice(0, 200) } : {},
+    ...payload.policySource ? { policySource: String(payload.policySource).slice(0, 64) } : {},
+    ...typeof payload.status === "number" ? { status: payload.status } : {},
+    ...payload.actorUid ? { actorUid: String(payload.actorUid).slice(0, 128) } : {}
+  };
+  if (tag === "[stage2-drive-delete-blocked]" || payload.result === "error" || payload.result === "failed") {
+    console.warn(tag, JSON.stringify(safeEntry));
+    return;
+  }
+  console.info(tag, JSON.stringify(safeEntry));
+}
+function resolveDriveAllowCustomerDelete(env = process.env) {
+  const raw = env[DRIVE_ALLOW_CUSTOMER_DELETE_ENV_KEY];
+  if (raw === void 0 || raw.trim() === "") {
+    return { allow: false, source: "default", invalidEnvValue: false };
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "true") {
+    return { allow: true, source: "env", invalidEnvValue: false };
+  }
+  if (normalized === "false") {
+    return { allow: false, source: "env", invalidEnvValue: false };
+  }
+  logDriveProtectionEvent("[stage2-drive-protection]", {
+    workspaceId: "_system",
+    resourceType: "env_policy",
+    operation: "parse_env",
+    result: "fallback_false",
+    reason: `Invalid ${DRIVE_ALLOW_CUSTOMER_DELETE_ENV_KEY} value; safely defaulting to false.`,
+    recoveryStatus: "not_applicable",
+    policySource: "invalid_env_fallback"
+  });
+  return { allow: false, source: "invalid_env_fallback", invalidEnvValue: true };
+}
+function resolveEffectiveDriveDeletePolicy(params) {
+  const parsedEnv = resolveDriveAllowCustomerDelete(params?.env);
+  const overrideVal = typeof params?.workspaceOverride === "boolean" ? params.workspaceOverride : null;
+  const effectiveAllowCustomerDelete = overrideVal !== null ? overrideVal : parsedEnv.allow;
+  const effectiveSource = overrideVal !== null ? "workspace_override" : parsedEnv.source === "default" ? "env_default" : parsedEnv.source;
+  return {
+    envDefaultAllowCustomerDelete: parsedEnv.allow,
+    envSource: parsedEnv.source,
+    envInvalidValue: parsedEnv.invalidEnvValue,
+    workspaceOverrideAllowCustomerDelete: overrideVal,
+    effectiveAllowCustomerDelete,
+    effectiveSource
+  };
+}
+function classifyDriveResourceType(input) {
+  if (input.isFolder) {
+    const clean = String(input.relativePath || input.filename || "").toLowerCase();
+    if (clean.includes("members")) return "member_folder";
+    if (clean.includes("crm")) return "crm_folder";
+    if (clean.includes("workspace")) return "workspace_folder";
+    return "canonical_folder";
+  }
+  const cat = String(input.sourceCategory || "").toLowerCase();
+  const path12 = String(input.relativePath || "").toLowerCase();
+  const name = String(input.filename || "").toLowerCase();
+  const sub = String(input.subfolderKind || "").toLowerCase();
+  if (cat.startsWith("crm_parquet_") || name.endsWith(".parquet") || path12.includes("/snapshots/")) {
+    return "parquet_snapshot";
+  }
+  if (cat.startsWith("crm_manifest_") || name === "manifest.json" || name.endsWith("/manifest.json") || path12 === "manifest.json" || path12.endsWith("/manifest.json")) {
+    return "manifest";
+  }
+  if (cat.startsWith("crm_journal_") || name === "changes.jsonl" || name.endsWith("/changes.jsonl") || path12 === "changes.jsonl" || path12.endsWith("/changes.jsonl") || path12.includes("/journal/")) {
+    return "jsonl_journal";
+  }
+  if (cat.startsWith("crm_schema_") || name === "schema.json" || name.endsWith("/schema.json") || path12 === "schema.json" || path12.endsWith("/schema.json")) {
+    return "schema";
+  }
+  if (sub === "shared_documents" || path12.includes("shareddocuments/")) {
+    return "shared_documents";
+  }
+  if (sub === "shared_files" || path12.includes("sharedfiles/")) {
+    return "shared_files";
+  }
+  if (sub === "imports" || path12.includes("imports/")) return "imports";
+  if (sub === "exports" || path12.includes("exports/")) return "exports";
+  if (sub === "documents" || path12.includes("documents/")) return "documents";
+  if (sub === "attachments" || path12.includes("attachments/") || name.startsWith("attachment_")) {
+    return "attachments";
+  }
+  if (cat.includes("contact")) return "contacts";
+  if (cat.includes("compan")) return "companies";
+  if (cat.includes("deal")) return "deals";
+  if (cat.includes("activit")) return "activities";
+  if (cat.includes("task")) return "tasks";
+  if (cat.includes("quote")) return "quotes";
+  if (cat.includes("bill")) return "bills";
+  if (cat.includes("history")) return "crmHistory";
+  if (sub === "crm" || cat.startsWith("crm_")) return "crm_folder";
+  if (path12.startsWith("collections/") || path12.startsWith("_journal/") || path12.startsWith("meta/")) {
+    return "parquet_snapshot";
+  }
+  return "attachments";
+}
+var DriveDeleteProtectedError = class extends Error {
+  constructor(status, code, message) {
+    super(message);
+    this.name = "DriveDeleteProtectedError";
+    this.status = status;
+    this.code = code;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+};
+function assertDriveDeleteAllowed(params) {
+  if (params.lastRecoverableCopy === true) {
+    logDriveProtectionEvent("[stage2-drive-delete-blocked]", {
+      workspaceId: params.workspaceId,
+      resourceType: params.resourceType,
+      resourceId: params.resourceId ?? null,
+      actorUid: params.actorUid ?? null,
+      operation: params.operation,
+      result: "blocked",
+      reason: "last_verified_recoverable_copy",
+      policySource: params.policy.effectiveSource,
+      recoveryStatus: "protected"
+    });
+    throw new DriveDeleteProtectedError(
+      409,
+      "DRIVE_LAST_COPY_PROTECTED",
+      "Cannot delete the only verified recoverable copy of this CRM storage file."
+    );
+  }
+  if (params.initiateKind === "internal_rotation" || params.initiateKind === "internal_atomic_replace") {
+    logDriveProtectionEvent("[stage2-drive-protection]", {
+      workspaceId: params.workspaceId,
+      resourceType: params.resourceType,
+      resourceId: params.resourceId ?? null,
+      actorUid: params.actorUid ?? null,
+      operation: params.operation,
+      result: "allowed_internal",
+      reason: params.initiateKind,
+      policySource: "internal_authorized",
+      recoveryStatus: "verified_copy_preserved"
+    });
+    return;
+  }
+  if (!params.policy.effectiveAllowCustomerDelete) {
+    logDriveProtectionEvent("[stage2-drive-delete-blocked]", {
+      workspaceId: params.workspaceId,
+      resourceType: params.resourceType,
+      resourceId: params.resourceId ?? null,
+      actorUid: params.actorUid ?? null,
+      operation: params.operation,
+      result: "blocked",
+      reason: "customer_delete_disabled",
+      policySource: params.policy.effectiveSource,
+      recoveryStatus: "protected"
+    });
+    throw new DriveDeleteProtectedError(
+      403,
+      "DRIVE_DELETE_DISABLED",
+      "Deleting Google Drive CRM storage files and folders through Veylo is disabled by your Google Drive Protection policy."
+    );
+  }
+  logDriveProtectionEvent("[stage2-drive-protection]", {
+    workspaceId: params.workspaceId,
+    resourceType: params.resourceType,
+    resourceId: params.resourceId ?? null,
+    actorUid: params.actorUid ?? null,
+    operation: params.operation,
+    result: "allowed",
+    reason: "customer_delete_enabled",
+    policySource: params.policy.effectiveSource,
+    recoveryStatus: "not_applicable"
+  });
+}
+function classifyDriveHttpStatus(status) {
+  if (status === 404) return "missing";
+  if (status === 401) return "auth_expired";
+  if (status === 403) return "permission_denied";
+  if (status === 429) return "rate_limited";
+  return "network_or_transient";
+}
+var SHARED_DRIVE_ROLE_GUIDANCE = [
+  {
+    role: "Contributor",
+    canDeleteOrMove: false,
+    summary: "Can add and edit files, but cannot move files to trash or delete folders in the Shared Drive."
+  },
+  {
+    role: "Content manager (fileOrganizer)",
+    canDeleteOrMove: true,
+    summary: "Can add, edit, move, and trash files inside the Shared Drive."
+  },
+  {
+    role: "Manager (organizer)",
+    canDeleteOrMove: true,
+    summary: "Full access including managing members, permissions, and deleting files or the Shared Drive."
+  }
+];
+async function inspectGoogleDrivePermissionCapabilities(params) {
+  const fetchImpl = params.fetchImpl ?? fetch;
+  const veyloDeletionBlocked = !params.effectiveAllowCustomerDelete;
+  const fallback = (storageKind, summary, requiresCustomerAction) => ({
+    storageKind,
+    veyloDeletionBlocked,
+    nativeDeleteRestrictionAvailable: storageKind === "shared_drive",
+    ownerCanDeleteDirectly: true,
+    requiresCustomerAction,
+    driveRole: null,
+    sharedDriveRoleGuidance: SHARED_DRIVE_ROLE_GUIDANCE,
+    summary,
+    limitationNote: storageKind === "shared_drive" ? "Veylo never changes Google Drive sharing permissions or member roles automatically. A Google Workspace admin must configure Shared Drive roles directly in Google Drive." : "For personal Google My Drive accounts, the account owner retains direct delete capability in Google Drive. Veylo cannot revoke owner permissions on personal My Drive."
+  });
+  if (!params.accessToken || !params.folderId) {
+    return fallback(
+      "unknown",
+      "Connect Google Drive and verify your canonical folder to inspect native Drive permissions.",
+      true
+    );
+  }
+  try {
+    const fields = encodeURIComponent("id,name,driveId,ownedByMe,capabilities(canDelete,canTrash,canDeleteChildren)");
+    const resp = await fetchImpl(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(params.folderId)}?fields=${fields}`,
+      { headers: { Authorization: `Bearer ${params.accessToken}` } }
+    );
+    if (!resp.ok) {
+      return fallback(
+        "unknown",
+        `Unable to verify native Google Drive permissions right now (HTTP ${resp.status}). Direct Google Drive deletion is not assumed blocked.`,
+        true
+      );
+    }
+    const meta = await resp.json();
+    if (meta.driveId) {
+      const canDeleteOrTrash = Boolean(meta.capabilities?.canDelete || meta.capabilities?.canTrash);
+      let inferredRole = null;
+      if (meta.capabilities?.canDeleteChildren === true && meta.capabilities?.canDelete === true) {
+        inferredRole = "organizer_or_fileOrganizer";
+      } else if (meta.capabilities?.canDelete === false && meta.capabilities?.canTrash === false) {
+        inferredRole = "contributor_or_lower";
+      }
+      return {
+        storageKind: "shared_drive",
+        veyloDeletionBlocked,
+        nativeDeleteRestrictionAvailable: true,
+        ownerCanDeleteDirectly: canDeleteOrTrash,
+        requiresCustomerAction: canDeleteOrTrash,
+        driveRole: inferredRole,
+        sharedDriveRoleGuidance: SHARED_DRIVE_ROLE_GUIDANCE,
+        summary: canDeleteOrTrash ? "This workspace uses a Google Workspace Shared Drive. The connected account currently has delete/trash capability; assign Contributor role in Google Drive to restrict direct deletion." : "This workspace uses a Google Workspace Shared Drive where the connected account cannot directly delete or trash the canonical folder.",
+        limitationNote: "Veylo never modifies Shared Drive memberships or roles automatically. Managers retain full control in Google Workspace."
+      };
+    }
+    return fallback(
+      "my_drive",
+      "This workspace uses a personal Google My Drive folder. The Google Drive account owner can still delete files directly in Google Drive.",
+      false
+    );
+  } catch {
+    return fallback(
+      "unknown",
+      "Unable to inspect native Google Drive permissions due to a network error. Direct Google Drive deletion is not assumed blocked.",
+      true
+    );
+  }
 }
 
 // src/lib/adminConfig.ts
@@ -28537,12 +29163,33 @@ ${content}\r
       },
       async deleteFile(relPath) {
         const { cleanPath, file } = await lookup(relPath, false);
+        const lower = cleanPath.toLowerCase();
+        if (lower === "manifest.json" || lower.endsWith("/manifest.json") || lower === "schema.json" || lower.endsWith("/schema.json") || lower === "changes.jsonl" || lower.endsWith("/changes.jsonl") || lower.endsWith(".parquet") || lower.startsWith("snapshots/") || lower.includes("/snapshots/") || lower.startsWith("journal/") || lower.includes("/journal/")) {
+          const policy = params.checkDeletePolicy ? await params.checkDeletePolicy(canonicalWorkspaceId) : resolveEffectiveDriveDeletePolicy();
+          assertDriveDeleteAllowed({
+            workspaceId: canonicalWorkspaceId,
+            resourceType: classifyDriveResourceType({ relativePath: cleanPath }),
+            resourceId: file?.id ?? cleanPath,
+            operation: "transport.deleteFile",
+            initiateKind: "customer",
+            policy
+          });
+        }
         fileMetaCache.delete(cleanPath);
         if (!file) return;
-        await fetchImpl(
+        const delResp = await fetchImpl(
           `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file.id)}`,
           { method: "DELETE", headers: { Authorization: `Bearer ${params.accessToken}` } }
         );
+        if (delResp.status === 401) {
+          throw new ByosTransportError("auth_expired", "Owner Google Drive session expired.");
+        }
+        if (delResp.status === 403) {
+          throw new ByosTransportError("permission_denied", "Google Drive denied deletion permission.");
+        }
+        if (delResp.status === 429) {
+          throw new ByosTransportError("rate_limited", "Google Drive rate limit reached.");
+        }
       },
       async uploadBinaryStream(upload) {
         const { targetFileName, cleanRelativePath } = parseSafeRelativePath(
@@ -28702,7 +29349,12 @@ ${content}\r
           contentLength: Number(resp.headers.get("content-length")) || void 0
         };
       },
-      async deleteBinaryFile({ externalId, relativePath }) {
+      async deleteBinaryFile({
+        externalId,
+        relativePath,
+        initiateKind,
+        lastRecoverableCopy
+      }) {
         let targetId = externalId;
         let resolvedMemberUid = null;
         let resolvedCleanPath = null;
@@ -28741,12 +29393,31 @@ ${content}\r
             );
           }
         }
+        const policy = params.checkDeletePolicy ? await params.checkDeletePolicy(canonicalWorkspaceId) : resolveEffectiveDriveDeletePolicy();
+        assertDriveDeleteAllowed({
+          workspaceId: canonicalWorkspaceId,
+          resourceType: classifyDriveResourceType({
+            relativePath: resolvedCleanPath ?? relativePath,
+            filename: resolvedCleanPath ?? relativePath
+          }),
+          resourceId: targetId || resolvedCleanPath || relativePath || null,
+          operation: "transport.deleteBinaryFile",
+          initiateKind: initiateKind ?? "customer",
+          policy,
+          lastRecoverableCopy
+        });
         const resp = await fetchImpl(
           `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(targetId)}`,
           { method: "DELETE", headers: { Authorization: `Bearer ${params.accessToken}` } }
         );
         if (resp.status === 401) {
           throw new ByosTransportError("auth_expired", "Owner Google Drive session expired.");
+        }
+        if (resp.status === 403) {
+          throw new ByosTransportError("permission_denied", "Google Drive denied deletion permission.");
+        }
+        if (resp.status === 429) {
+          throw new ByosTransportError("rate_limited", "Google Drive rate limit reached.");
         }
         if (!resp.ok && resp.status !== 404) {
           throw new Error(`Google Drive attachment deletion failed (${resp.status}).`);
@@ -29017,7 +29688,8 @@ function createServerByosBroker(options) {
               stage2RootFolderId: adminFolder.crmFolderId,
               stage2MemberRootFolderId: adminFolder.memberRootFolderId,
               stage2OwnerUid: adminFolder.userId,
-              stage2DriveRepository: stage2Repo
+              stage2DriveRepository: stage2Repo,
+              checkDeletePolicy: options.checkDeletePolicy
             })
           };
         }
@@ -29032,7 +29704,8 @@ function createServerByosBroker(options) {
           fetchImpl,
           folderRegistry,
           driveAccountEmail: stored.email,
-          hierarchyMode: legacyRecord?.hierarchyMode
+          hierarchyMode: legacyRecord?.hierarchyMode,
+          checkDeletePolicy: options.checkDeletePolicy
         })
       };
     }
@@ -29714,6 +30387,19 @@ function createServerByosBroker(options) {
           "Forbidden: only workspace admins or the original uploader can delete this attachment."
         );
       }
+      const policy = options.checkDeletePolicy ? await options.checkDeletePolicy(params.workspaceId) : resolveEffectiveDriveDeletePolicy();
+      assertDriveDeleteAllowed({
+        workspaceId: params.workspaceId,
+        resourceType: classifyDriveResourceType({
+          relativePath: existingLink.relativePath,
+          filename: existingLink.name
+        }),
+        resourceId: existingLink.externalId || params.attachmentId,
+        actorUid: params.caller.uid,
+        operation: "deleteBrokeredAttachment",
+        initiateKind: "customer",
+        policy
+      });
       await binaryDeleteForTransport(conn.transport, {
         externalId: existingLink.externalId,
         relativePath: existingLink.relativePath
@@ -31517,11 +32203,26 @@ function createWorkspaceDriveProvisioner(options) {
       }
     );
     if (resp.status === 404) return null;
-    if (resp.status === 401) {
+    const statusKind = classifyDriveHttpStatus(resp.status);
+    if (statusKind === "auth_expired") {
       throw new WorkspaceDriveAccessError(
         401,
         "DRIVE_RECONNECT_REQUIRED",
         "Google Drive authorization expired or was revoked. Please reconnect Google Drive."
+      );
+    }
+    if (statusKind === "permission_denied") {
+      throw new WorkspaceDriveAccessError(
+        403,
+        "DRIVE_PERMISSION_DENIED",
+        `Google Drive permission denied while verifying folder (${resp.status}).`
+      );
+    }
+    if (statusKind === "rate_limited") {
+      throw new WorkspaceDriveAccessError(
+        429,
+        "DRIVE_RATE_LIMITED",
+        `Google Drive rate limit reached while verifying folder (${resp.status}).`
       );
     }
     if (!resp.ok) {
@@ -31554,11 +32255,26 @@ function createWorkspaceDriveProvisioner(options) {
         headers: { Authorization: `Bearer ${params.accessToken}` }
       }
     );
-    if (resp.status === 401) {
+    const recoveryKind = classifyDriveHttpStatus(resp.status);
+    if (recoveryKind === "auth_expired") {
       throw new WorkspaceDriveAccessError(
         401,
         "DRIVE_RECONNECT_REQUIRED",
         "Google Drive authorization expired or was revoked. Please reconnect Google Drive."
+      );
+    }
+    if (recoveryKind === "permission_denied") {
+      throw new WorkspaceDriveAccessError(
+        403,
+        "DRIVE_PERMISSION_DENIED",
+        `Google Drive permission denied during canonical recovery lookup (${resp.status}).`
+      );
+    }
+    if (recoveryKind === "rate_limited") {
+      throw new WorkspaceDriveAccessError(
+        429,
+        "DRIVE_RATE_LIMITED",
+        `Google Drive rate limit reached during canonical recovery lookup (${resp.status}).`
       );
     }
     if (!resp.ok) {
@@ -32870,6 +33586,23 @@ Content-Type: ${mimeType}\r
       if (!record.isShared && record.ownerUid !== params.authenticatedUserId && !params.isWorkspaceAdmin) {
         throw new WorkspaceDriveAccessError(403, "CROSS_USER_FILE_FORBIDDEN", "Forbidden: you cannot delete another member's private file.");
       }
+      const deletePolicy = options.checkDeletePolicy ? await options.checkDeletePolicy(params.workspaceId) : resolveEffectiveDriveDeletePolicy();
+      const resourceType = classifyDriveResourceType({
+        sourceCategory: record.sourceCategory,
+        subfolderKind: record.subfolderKind,
+        filename: record.originalFilename,
+        isFolder: record.contentType === DRIVE_FOLDER_MIME
+      });
+      assertDriveDeleteAllowed({
+        workspaceId: params.workspaceId,
+        resourceType,
+        resourceId: record.driveFileId,
+        actorUid: params.authenticatedUserId,
+        operation: "deleteAuthorizedFile",
+        initiateKind: params.initiateKind ?? "customer",
+        policy: deletePolicy,
+        lastRecoverableCopy: params.lastRecoverableCopy
+      });
       const resp = await fetchImpl(
         `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(record.driveFileId)}`,
         {
@@ -32879,6 +33612,12 @@ Content-Type: ${mimeType}\r
       );
       if (resp.status === 401) {
         throw new WorkspaceDriveAccessError(401, "DRIVE_RECONNECT_REQUIRED", "Google Drive authorization expired.");
+      }
+      if (resp.status === 403) {
+        throw new WorkspaceDriveAccessError(403, "DRIVE_PERMISSION_DENIED", "Google Drive denied deletion permission.");
+      }
+      if (resp.status === 429) {
+        throw new WorkspaceDriveAccessError(429, "DRIVE_RATE_LIMITED", "Google Drive rate limit reached.");
       }
       if (!resp.ok && resp.status !== 404) {
         throw new WorkspaceDriveAccessError(502, "DRIVE_DELETE_FAILED", `Google Drive delete failed (${resp.status}).`);
@@ -32984,6 +33723,25 @@ Content-Type: ${mimeType}\r
               checkDuplicateNameUnderParent: true
             });
             if (sharedRoot.repairedFromMissingOrTrashed) {
+              logDriveProtectionEvent("[stage2-drive-folder-missing]", {
+                workspaceId: params.workspaceId,
+                resourceType: "canonical_folder",
+                resourceId: sharedRoot.previousFolderId ?? null,
+                operation: "repairWorkspaceFolders",
+                result: "missing_or_trashed",
+                reason: "WorkspaceShared folder missing or trashed",
+                recoveryStatus: "repairing"
+              });
+              logDriveProtectionEvent("[stage2-drive-folder-repaired]", {
+                workspaceId: params.workspaceId,
+                resourceType: "canonical_folder",
+                previousFolderId: sharedRoot.previousFolderId ?? null,
+                newFolderId: sharedRoot.id,
+                operation: "repairWorkspaceFolders",
+                result: sharedRoot.recovered ? "recovered_by_app_properties" : "recreated",
+                reason: "WorkspaceShared folder restored under canonical workspace root",
+                recoveryStatus: "repaired"
+              });
               repairedFolders.push({
                 scope: "shared",
                 folderName: WORKSPACE_SHARED_CONTAINER_NAME,
@@ -33344,6 +34102,15 @@ Content-Type: ${mimeType}\r
                   if (!fc.fileId) continue;
                   const meta = await driveGetNodeById(params.accessToken, fc.fileId);
                   if (!meta || meta.trashed || Array.isArray(meta.parents) && meta.parents.length > 0 && !meta.parents.includes(fc.expectedParentId)) {
+                    logDriveProtectionEvent("[stage2-drive-file-missing]", {
+                      workspaceId: params.workspaceId,
+                      resourceType: classifyDriveResourceType({ filename: fc.filename }),
+                      resourceId: fc.fileId,
+                      operation: "repairWorkspaceFolders",
+                      result: "missing",
+                      reason: !meta ? "file_not_found_404" : meta.trashed ? "file_trashed" : "parent_replaced",
+                      recoveryStatus: "needs_pg_rebuild"
+                    });
                     inaccessibleFiles.push({
                       driveFileId: fc.fileId,
                       filename: fc.filename,
@@ -34925,6 +35692,12 @@ var PostgresUnavailableError = class extends Error {
     this.code = code;
   }
 };
+async function runAdvisoryLockTransaction(executor, lockKey, fn) {
+  if (typeof executor.withAdvisoryLockTransaction === "function") {
+    return executor.withAdvisoryLockTransaction(lockKey, fn);
+  }
+  return executor.withAdvisoryLock(lockKey, () => executor.transaction(fn));
+}
 function hashAdvisoryLockKey(lockKey) {
   const digest = crypto24.createHash("sha256").update(lockKey).digest();
   return {
@@ -35138,6 +35911,58 @@ function createPgPoolExecutor(config) {
         if (acquired) {
           await client.query("SELECT pg_advisory_unlock($1::int4, $2::int4)", [keyHigh, keyLow]).catch(() => void 0);
         }
+        client.release();
+      }
+    },
+    async withAdvisoryLockTransaction(lockKey, fn) {
+      if (closed) {
+        throw new PostgresUnavailableError("PostgreSQL pool is shutting down.");
+      }
+      const { keyHigh, keyLow } = hashAdvisoryLockKey(lockKey);
+      let client;
+      try {
+        client = await pool.connect();
+      } catch (err) {
+        return wrapQueryError(err);
+      }
+      let inTx = false;
+      try {
+        await client.query("BEGIN");
+        inTx = true;
+        const res = await client.query(
+          "SELECT pg_try_advisory_xact_lock($1::int4, $2::int4) AS locked",
+          [keyHigh, keyLow]
+        );
+        const acquired = Boolean(res.rows[0]?.locked);
+        if (!acquired) {
+          await client.query("ROLLBACK").catch(() => void 0);
+          inTx = false;
+          return { acquired: false };
+        }
+        const txQuery = {
+          async query(sql, params = []) {
+            const qRes = await client.query(sql, [...params]);
+            return {
+              rows: qRes.rows,
+              rowCount: typeof qRes.rowCount === "number" ? qRes.rowCount : qRes.rows.length
+            };
+          }
+        };
+        const result = await fn(txQuery);
+        await client.query("COMMIT");
+        inTx = false;
+        lastConnected = true;
+        lastError = null;
+        return { acquired: true, result };
+      } catch (err) {
+        if (inTx) {
+          await client.query("ROLLBACK").catch(() => void 0);
+        }
+        if (isTransientPostgresError(err)) {
+          return wrapQueryError(err);
+        }
+        throw err;
+      } finally {
         client.release();
       }
     },
@@ -35705,6 +36530,350 @@ var POSTGRES_SYNC_MIGRATIONS = [
         ON sync_operations (workspace_id, seq_no ASC)
         WHERE COALESCE(drive_sync_status, 'pending') <> 'synced'`
     ]
+  },
+  {
+    version: 12,
+    name: "012_workspace_ownership_invites_and_handover",
+    statements: [
+      `CREATE TABLE IF NOT EXISTS workspace_accounts (
+        uid TEXT PRIMARY KEY,
+        email TEXT NOT NULL,
+        display_name TEXT NOT NULL DEFAULT '',
+        account_type TEXT NOT NULL DEFAULT 'personal' CHECK (account_type IN ('personal', 'company_member', 'company_admin')),
+        active_workspace_id TEXT,
+        email_verified BOOLEAN NOT NULL DEFAULT FALSE,
+        is_platform_super_admin BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE TABLE IF NOT EXISTS workspace_records (
+        workspace_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        company_admin_uid TEXT NOT NULL,
+        plan_key TEXT NOT NULL DEFAULT 'unactivated',
+        subscription_status TEXT NOT NULL DEFAULT 'unactivated' CHECK (subscription_status IN ('unactivated', 'active', 'past_due', 'suspended', 'expired')),
+        seat_limit INTEGER NOT NULL DEFAULT 0 CHECK (seat_limit >= 0),
+        origin_payment_id TEXT,
+        created_from_purchase BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_ws_records_origin_payment
+        ON workspace_records (origin_payment_id)
+        WHERE origin_payment_id IS NOT NULL`,
+      `CREATE TABLE IF NOT EXISTS workspace_memberships (
+        workspace_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        role TEXT NOT NULL CHECK (role IN ('company_admin', 'company_staff')),
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended', 'revoked')),
+        email TEXT NOT NULL DEFAULT '',
+        display_name TEXT NOT NULL DEFAULT '',
+        invited_by_uid TEXT,
+        invite_id TEXT,
+        joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        revoked_at TIMESTAMPTZ,
+        revoked_by_uid TEXT,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (workspace_id, user_id)
+      )`,
+      // Database-enforced invariant: at most ONE active Company Admin per workspace.
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_ws_memberships_single_active_admin
+        ON workspace_memberships (workspace_id)
+        WHERE role = 'company_admin' AND status = 'active'`,
+      `CREATE INDEX IF NOT EXISTS idx_ws_memberships_user
+        ON workspace_memberships (user_id, status)`,
+      `CREATE TABLE IF NOT EXISTS workspace_processed_payments (
+        payment_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        purchaser_uid TEXT NOT NULL,
+        plan_key TEXT NOT NULL,
+        seat_limit INTEGER NOT NULL CHECK (seat_limit >= 0),
+        status TEXT NOT NULL CHECK (status IN ('succeeded', 'failed', 'pending')),
+        processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE TABLE IF NOT EXISTS workspace_invite_codes (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        code_hash TEXT NOT NULL UNIQUE,
+        code_prefix TEXT NOT NULL DEFAULT '',
+        bound_email TEXT,
+        assigned_role TEXT NOT NULL DEFAULT 'company_staff' CHECK (assigned_role = 'company_staff'),
+        max_uses INTEGER NOT NULL DEFAULT 1 CHECK (max_uses >= 1 AND max_uses <= 500),
+        used_count INTEGER NOT NULL DEFAULT 0 CHECK (used_count >= 0 AND used_count <= max_uses),
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'exhausted', 'revoked', 'expired')),
+        created_by_uid TEXT NOT NULL,
+        expires_at TIMESTAMPTZ NOT NULL,
+        revoked_at TIMESTAMPTZ,
+        revoked_by_uid TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_ws_invite_codes_ws_status
+        ON workspace_invite_codes (workspace_id, status)`,
+      `CREATE TABLE IF NOT EXISTS workspace_invite_redemptions (
+        invite_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        redeemed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (invite_id, user_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS workspace_admin_transfers (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        previous_admin_uid TEXT NOT NULL,
+        proposed_admin_uid TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN (
+          'initiated',
+          'drive_readiness_checked',
+          'pg_transferred',
+          'firestore_sync_pending',
+          'completed',
+          'failed_recoverable',
+          'cancelled',
+          'expired'
+        )),
+        confirm_token_hash TEXT,
+        confirm_token_expires_at TIMESTAMPTZ,
+        confirm_token_used_at TIMESTAMPTZ,
+        idempotency_key TEXT,
+        drive_type TEXT NOT NULL DEFAULT 'unknown' CHECK (drive_type IN ('my_drive', 'shared_drive', 'disconnected', 'unknown')),
+        drive_readiness_status TEXT NOT NULL DEFAULT 'pending' CHECK (drive_readiness_status IN ('pending', 'ready', 'requires_oauth', 'requires_manual_sharing', 'blocked')),
+        oauth_reauthorization_required BOOLEAN NOT NULL DEFAULT FALSE,
+        firestore_sync_status TEXT NOT NULL DEFAULT 'pending' CHECK (firestore_sync_status IN ('pending', 'synced', 'failed_retryable', 'not_configured')),
+        initiated_by_uid TEXT NOT NULL,
+        confirmed_at TIMESTAMPTZ,
+        completed_at TIMESTAMPTZ,
+        failure_code TEXT,
+        failure_detail TEXT,
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CHECK (previous_admin_uid <> proposed_admin_uid)
+      )`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_ws_admin_transfers_active
+        ON workspace_admin_transfers (workspace_id)
+        WHERE status IN ('initiated', 'drive_readiness_checked', 'pg_transferred', 'firestore_sync_pending', 'failed_recoverable')`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_ws_admin_transfers_idempotency
+        ON workspace_admin_transfers (workspace_id, idempotency_key)
+        WHERE idempotency_key IS NOT NULL`,
+      `CREATE TABLE IF NOT EXISTS workspace_drive_handover_migrations (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        handover_kind TEXT NOT NULL CHECK (handover_kind IN ('admin_transfer', 'staff_departure')),
+        source_owner_uid TEXT NOT NULL,
+        destination_owner_uid TEXT NOT NULL,
+        drive_type TEXT NOT NULL CHECK (drive_type IN ('my_drive_personal', 'my_drive_workspace', 'shared_drive', 'unknown')),
+        status TEXT NOT NULL CHECK (status IN (
+          'initiated',
+          'source_authorization_pending',
+          'destination_authorization_pending',
+          'inventory_in_progress',
+          'ownership_transfer_in_progress',
+          'copy_in_progress',
+          'verification_in_progress',
+          'cutover_ready',
+          'destination_activated',
+          'old_connection_retirement_pending',
+          'completed',
+          'failed_recoverable'
+        )),
+        source_root_folder_id TEXT,
+        destination_root_folder_id TEXT,
+        source_google_account TEXT,
+        destination_google_account TEXT,
+        estimated_size_bytes BIGINT NOT NULL DEFAULT 0,
+        total_discovered_folders INTEGER NOT NULL DEFAULT 0,
+        total_discovered_files INTEGER NOT NULL DEFAULT 0,
+        ownership_transfers_requested INTEGER NOT NULL DEFAULT 0,
+        ownership_transfers_accepted INTEGER NOT NULL DEFAULT 0,
+        files_copied INTEGER NOT NULL DEFAULT 0,
+        files_verified INTEGER NOT NULL DEFAULT 0,
+        files_skipped INTEGER NOT NULL DEFAULT 0,
+        files_failed INTEGER NOT NULL DEFAULT 0,
+        inventory_watermark_seq BIGINT NOT NULL DEFAULT 0,
+        checkpoint_cursor TEXT,
+        last_error_code TEXT,
+        last_error_message TEXT,
+        idempotency_key TEXT,
+        started_by_uid TEXT NOT NULL,
+        activated_at TIMESTAMPTZ,
+        completed_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_ws_drive_handover_active
+        ON workspace_drive_handover_migrations (workspace_id, handover_kind, source_owner_uid)
+        WHERE status NOT IN ('completed', 'failed_recoverable')`,
+      `CREATE TABLE IF NOT EXISTS workspace_drive_handover_items (
+        migration_id TEXT NOT NULL,
+        source_drive_id TEXT NOT NULL,
+        destination_drive_id TEXT,
+        source_parent_id TEXT,
+        destination_parent_id TEXT,
+        item_kind TEXT NOT NULL CHECK (item_kind IN ('folder', 'file')),
+        mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+        size_bytes BIGINT NOT NULL DEFAULT 0,
+        source_sha256 TEXT,
+        destination_sha256 TEXT,
+        transfer_strategy TEXT NOT NULL CHECK (transfer_strategy IN ('preserve_shared_drive', 'ownership_transfer', 'copy_stream', 'skip')),
+        status TEXT NOT NULL CHECK (status IN (
+          'pending',
+          'ownership_requested',
+          'ownership_accepted',
+          'copied',
+          'verified',
+          'skipped',
+          'failed'
+        )),
+        skip_reason TEXT,
+        error_code TEXT,
+        error_message TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (migration_id, source_drive_id)
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_ws_drive_handover_items_status
+        ON workspace_drive_handover_items (migration_id, status)`,
+      `CREATE TABLE IF NOT EXISTS workspace_ownership_audit_events (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        transfer_id TEXT,
+        actor_uid TEXT NOT NULL,
+        previous_admin_uid TEXT,
+        new_admin_uid TEXT,
+        operation TEXT NOT NULL,
+        result TEXT NOT NULL CHECK (result IN ('allowed', 'succeeded', 'blocked', 'failed', 'pending')),
+        failure_code TEXT,
+        details_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_ws_ownership_audit_ws_created
+        ON workspace_ownership_audit_events (workspace_id, created_at DESC)`
+    ]
+  },
+  {
+    version: 13,
+    name: "admin_transfer_and_authority_outbox_v1",
+    statements: [
+      `ALTER TABLE workspace_admin_transfers
+         ADD COLUMN IF NOT EXISTS firestore_synced BOOLEAN NOT NULL DEFAULT FALSE`,
+      `ALTER TABLE workspace_admin_transfers
+         ADD COLUMN IF NOT EXISTS old_admin_claims_updated BOOLEAN NOT NULL DEFAULT FALSE`,
+      `ALTER TABLE workspace_admin_transfers
+         ADD COLUMN IF NOT EXISTS new_admin_claims_updated BOOLEAN NOT NULL DEFAULT FALSE`,
+      `ALTER TABLE workspace_admin_transfers
+         ADD COLUMN IF NOT EXISTS old_admin_tokens_revoked BOOLEAN NOT NULL DEFAULT FALSE`,
+      `ALTER TABLE workspace_admin_transfers
+         ADD COLUMN IF NOT EXISTS new_admin_tokens_revoked BOOLEAN NOT NULL DEFAULT FALSE`,
+      `ALTER TABLE workspace_admin_transfers
+         ADD COLUMN IF NOT EXISTS next_retry_at TIMESTAMPTZ`,
+      `ALTER TABLE workspace_admin_transfers
+         ADD COLUMN IF NOT EXISTS last_attempt_at TIMESTAMPTZ`,
+      `ALTER TABLE workspace_admin_transfers
+         ADD COLUMN IF NOT EXISTS lease_owner TEXT`,
+      `ALTER TABLE workspace_admin_transfers
+         ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ`,
+      `CREATE TABLE IF NOT EXISTS workspace_authority_outbox (
+        id TEXT PRIMARY KEY,
+        operation_type TEXT NOT NULL CHECK (operation_type IN ('admin_transfer_sync', 'staff_departure_revoke')),
+        workspace_id TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        actor_uid TEXT NOT NULL,
+        target_uid TEXT NOT NULL,
+        payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'processing', 'completed', 'failed_permanent')),
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 8,
+        next_retry_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        last_attempt_at TIMESTAMPTZ,
+        lease_owner TEXT,
+        lease_expires_at TIMESTAMPTZ,
+        firestore_synced BOOLEAN NOT NULL DEFAULT FALSE,
+        claims_updated BOOLEAN NOT NULL DEFAULT FALSE,
+        tokens_revoked BOOLEAN NOT NULL DEFAULT FALSE,
+        last_error_code TEXT,
+        last_error_message TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        completed_at TIMESTAMPTZ
+      )`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_ws_authority_outbox_op_entity
+        ON workspace_authority_outbox (operation_type, workspace_id, entity_id)`,
+      `CREATE INDEX IF NOT EXISTS idx_ws_authority_outbox_due
+        ON workspace_authority_outbox (status, next_retry_at)
+        WHERE status IN ('pending', 'processing')`,
+      `CREATE TABLE IF NOT EXISTS workspace_staff_departures (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        departing_staff_uid TEXT NOT NULL,
+        actor_uid TEXT NOT NULL,
+        reason TEXT,
+        seat_released BOOLEAN NOT NULL DEFAULT FALSE,
+        pg_revoked BOOLEAN NOT NULL DEFAULT TRUE,
+        firestore_revoked BOOLEAN NOT NULL DEFAULT FALSE,
+        tokens_revoked BOOLEAN NOT NULL DEFAULT FALSE,
+        sync_status TEXT NOT NULL CHECK (sync_status IN ('completed', 'sync_pending', 'failed_recoverable')),
+        outbox_id TEXT,
+        handover_migration_id TEXT,
+        failure_code TEXT,
+        failure_detail TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        completed_at TIMESTAMPTZ
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_ws_staff_departures_ws_uid
+        ON workspace_staff_departures (workspace_id, departing_staff_uid, created_at DESC)`
+    ]
+  },
+  {
+    version: 14,
+    name: "drive_handover_real_execution_v1",
+    statements: [
+      `ALTER TABLE workspace_drive_handover_migrations
+         ADD COLUMN IF NOT EXISTS source_token_ref TEXT`,
+      `ALTER TABLE workspace_drive_handover_migrations
+         ADD COLUMN IF NOT EXISTS destination_token_ref TEXT`,
+      `ALTER TABLE workspace_drive_handover_migrations
+         ADD COLUMN IF NOT EXISTS source_authorized_at TIMESTAMPTZ`,
+      `ALTER TABLE workspace_drive_handover_migrations
+         ADD COLUMN IF NOT EXISTS destination_authorized_at TIMESTAMPTZ`,
+      `ALTER TABLE workspace_drive_handover_migrations
+         ADD COLUMN IF NOT EXISTS shared_drive_id TEXT`,
+      `ALTER TABLE workspace_drive_handover_migrations
+         ADD COLUMN IF NOT EXISTS pending_folder_queue_json JSONB NOT NULL DEFAULT '[]'::jsonb`,
+      `ALTER TABLE workspace_drive_handover_migrations
+         ADD COLUMN IF NOT EXISTS lease_owner TEXT`,
+      `ALTER TABLE workspace_drive_handover_migrations
+         ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ`,
+      `ALTER TABLE workspace_drive_handover_items
+         ADD COLUMN IF NOT EXISTS source_name TEXT NOT NULL DEFAULT ''`,
+      `ALTER TABLE workspace_drive_handover_items
+         ADD COLUMN IF NOT EXISTS is_shortcut BOOLEAN NOT NULL DEFAULT FALSE`,
+      `ALTER TABLE workspace_drive_handover_items
+         ADD COLUMN IF NOT EXISTS shortcut_target_id TEXT`,
+      `ALTER TABLE workspace_drive_handover_items
+         ADD COLUMN IF NOT EXISTS owned_by_me BOOLEAN NOT NULL DEFAULT FALSE`,
+      `ALTER TABLE workspace_drive_handover_items
+         ADD COLUMN IF NOT EXISTS can_copy BOOLEAN NOT NULL DEFAULT TRUE`,
+      `ALTER TABLE workspace_drive_handover_items
+         ADD COLUMN IF NOT EXISTS drive_owner_email TEXT`,
+      `ALTER TABLE workspace_drive_handover_items
+         ADD COLUMN IF NOT EXISTS md5_checksum TEXT`,
+      `ALTER TABLE workspace_drive_handover_items
+         ADD COLUMN IF NOT EXISTS resumable_session_uri TEXT`,
+      `ALTER TABLE workspace_drive_handover_items
+         ADD COLUMN IF NOT EXISTS bytes_transferred BIGINT NOT NULL DEFAULT 0`,
+      `ALTER TABLE workspace_drive_handover_items
+         ADD COLUMN IF NOT EXISTS verification_details_json JSONB NOT NULL DEFAULT '{}'::jsonb`,
+      `ALTER TABLE workspace_drive_handover_items
+         ADD COLUMN IF NOT EXISTS verified_at TIMESTAMPTZ`,
+      `ALTER TABLE oauth_pending_states
+         ADD COLUMN IF NOT EXISTS purpose TEXT NOT NULL DEFAULT 'workspace_connect'`,
+      `ALTER TABLE oauth_pending_states
+         ADD COLUMN IF NOT EXISTS handover_migration_id TEXT`,
+      `ALTER TABLE oauth_pending_states
+         ADD COLUMN IF NOT EXISTS handover_role TEXT`
+    ]
   }
 ];
 async function runPostgresSyncMigrations(executor) {
@@ -35798,7 +36967,19 @@ var REQUIRED_SYNC_TABLES = [
   "workspace_drive_folder_identities",
   "workspace_drive_restoration_tasks",
   "oauth_pending_states",
-  "drive_pull_audits"
+  "drive_pull_audits",
+  "workspace_accounts",
+  "workspace_records",
+  "workspace_memberships",
+  "workspace_processed_payments",
+  "workspace_invite_codes",
+  "workspace_invite_redemptions",
+  "workspace_admin_transfers",
+  "workspace_drive_handover_migrations",
+  "workspace_drive_handover_items",
+  "workspace_ownership_audit_events",
+  "workspace_authority_outbox",
+  "workspace_staff_departures"
 ];
 async function getPostgresMigrationStatus(executor) {
   const latestExpectedVersion = POSTGRES_SYNC_MIGRATIONS.reduce(
@@ -41570,11 +42751,26 @@ var Stage2CorruptJournalError = class extends Error {
     this.name = "Stage2CorruptJournalError";
   }
 };
+var Stage2DriveHttpError = class extends Error {
+  constructor(status, kind, message) {
+    super(message);
+    this.name = "Stage2DriveHttpError";
+    this.status = status;
+    this.kind = kind;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+};
 function classifyStage2DriveError(err) {
   const message = redactSecretsForLog(err instanceof Error ? err.message : String(err));
-  const isAuth = err instanceof Stage2DriveAuthError || /\b401\b|invalid_grant|revoked|token expired/i.test(message);
+  const isAuth = err instanceof Stage2DriveAuthError || err instanceof Stage2DriveHttpError && err.kind === "auth_expired" || /\b401\b|invalid_grant|revoked|token expired/i.test(message);
   if (isAuth) {
     return { message, isAuth: true, isPermanent: false };
+  }
+  if (err instanceof Stage2DriveHttpError && err.kind === "rate_limited") {
+    return { message, isAuth: false, isPermanent: false };
+  }
+  if (err instanceof Stage2DriveHttpError && err.kind === "permission_denied") {
+    return { message, isAuth: false, isPermanent: true };
   }
   const isPermanent = err instanceof DriveFolderRepairError || err instanceof Stage2CorruptJournalError || /DRIVE_FOLDER_REPAIR_REQUIRED|DUPLICATE_DRIVE_FOLDERS_DETECTED|appProperties check|corrupt|invalid jsonl/i.test(message) || /\((400|403|404)\)/.test(message);
   return { message, isAuth: false, isPermanent };
@@ -41769,13 +42965,32 @@ function createStage2DriveSyncEngine(options) {
       { headers: { Authorization: `Bearer ${accessToken}` } }
     );
     if (resp.status === 404) return null;
-    if (resp.status === 401) {
+    const statusKind = classifyDriveHttpStatus(resp.status);
+    if (statusKind === "auth_expired") {
       throw new Stage2DriveAuthError(
         "Google Drive authorization expired or was revoked. Please reconnect Google Drive."
       );
     }
+    if (statusKind === "permission_denied") {
+      throw new Stage2DriveHttpError(
+        resp.status,
+        "permission_denied",
+        `Google Drive permission denied during metadata lookup (${resp.status}).`
+      );
+    }
+    if (statusKind === "rate_limited") {
+      throw new Stage2DriveHttpError(
+        resp.status,
+        "rate_limited",
+        `Google Drive rate limit reached during metadata lookup (${resp.status}).`
+      );
+    }
     if (!resp.ok) {
-      throw new Error(`Google Drive metadata lookup failed (${resp.status}).`);
+      throw new Stage2DriveHttpError(
+        resp.status,
+        statusKind,
+        `Google Drive metadata lookup failed (${resp.status}).`
+      );
     }
     return await resp.json();
   };
@@ -42620,52 +43835,182 @@ Content-Type: ${params.contentType}\r
             inaccessibleFiles
           };
         };
+        let activeConn = conn;
         try {
-          if (!conn.rootFolderId) {
+          if (!activeConn.rootFolderId) {
+            logDriveProtectionEvent("[stage2-drive-folder-missing]", {
+              workspaceId,
+              resourceType: "canonical_folder",
+              operation: "syncWorkspaceNow.verifyRoot",
+              result: "missing",
+              reason: "root_folder_id_unbound",
+              recoveryStatus: "manual_repair_required"
+            });
             throw new DriveFolderRepairError(
               "DRIVE_FOLDER_REPAIR_REQUIRED",
               "Workspace Veylo CRM root folder ID is not bound in PostgreSQL."
             );
           }
-          const rootMeta = await driveGetMeta(accessToken, conn.rootFolderId);
+          const rootMeta = await driveGetMeta(accessToken, activeConn.rootFolderId);
           if (!rootMeta || rootMeta.trashed || rootMeta.mimeType !== DRIVE_FOLDER_MIME) {
+            logDriveProtectionEvent("[stage2-drive-folder-missing]", {
+              workspaceId,
+              resourceType: "canonical_folder",
+              resourceId: activeConn.rootFolderId,
+              operation: "syncWorkspaceNow.verifyRoot",
+              result: !rootMeta ? "missing_404" : "trashed_or_invalid",
+              reason: "canonical_root_missing_or_trashed",
+              recoveryStatus: "manual_repair_required"
+            });
             throw new DriveFolderRepairError(
               "DRIVE_FOLDER_REPAIR_REQUIRED",
-              `Workspace canonical root folder (${conn.rootFolderId}) is missing, trashed, or no longer a folder.`,
-              { folderId: conn.rootFolderId }
+              `Workspace canonical root folder (${activeConn.rootFolderId}) is missing, trashed, or no longer a folder.`,
+              { folderId: activeConn.rootFolderId }
             );
           }
-          const isFlatRootLayout = !conn.workspaceRootFolderId || conn.workspaceRootFolderId === conn.rootFolderId;
+          const isFlatRootLayout = !activeConn.workspaceRootFolderId || activeConn.workspaceRootFolderId === activeConn.rootFolderId;
           if (isFlatRootLayout && rootMeta.appProperties?.veyloWorkspaceId && rootMeta.appProperties.veyloWorkspaceId !== workspaceId) {
             throw new DriveFolderRepairError(
               "DRIVE_FOLDER_REPAIR_REQUIRED",
-              `Workspace canonical root folder (${conn.rootFolderId}) belongs to a different workspace (${rootMeta.appProperties.veyloWorkspaceId}).`,
-              { folderId: conn.rootFolderId }
+              `Workspace canonical root folder (${activeConn.rootFolderId}) belongs to a different workspace (${rootMeta.appProperties.veyloWorkspaceId}).`,
+              { folderId: activeConn.rootFolderId }
             );
           }
-          if (conn.workspaceRootFolderId && conn.workspaceRootFolderId !== conn.rootFolderId) {
-            const wsMeta = await driveGetMeta(accessToken, conn.workspaceRootFolderId);
-            if (!wsMeta || wsMeta.trashed || wsMeta.mimeType !== DRIVE_FOLDER_MIME || Array.isArray(wsMeta.parents) && wsMeta.parents.length > 0 && !wsMeta.parents.includes(conn.rootFolderId)) {
-              throw new DriveFolderRepairError(
-                "DRIVE_FOLDER_REPAIR_REQUIRED",
-                `Workspace container folder (${conn.workspaceRootFolderId}) is missing, trashed, or outside the canonical Veylo CRM root.`,
-                { folderId: conn.workspaceRootFolderId }
-              );
+          let workspaceContainerReplaced = false;
+          let nextWorkspaceRootFolderId = activeConn.workspaceRootFolderId;
+          let nextMembersFolderId = activeConn.membersFolderId;
+          let connChanged = false;
+          if (activeConn.workspaceRootFolderId && activeConn.workspaceRootFolderId !== activeConn.rootFolderId) {
+            const wsMeta = await driveGetMeta(accessToken, activeConn.workspaceRootFolderId);
+            const wsInvalid = !wsMeta || wsMeta.trashed || wsMeta.mimeType !== DRIVE_FOLDER_MIME || Array.isArray(wsMeta.parents) && wsMeta.parents.length > 0 && !wsMeta.parents.includes(activeConn.rootFolderId);
+            if (wsInvalid) {
+              logDriveProtectionEvent("[stage2-drive-folder-missing]", {
+                workspaceId,
+                resourceType: "workspace_folder",
+                resourceId: activeConn.workspaceRootFolderId,
+                operation: "syncWorkspaceNow.verifyWorkspaceContainer",
+                result: !wsMeta ? "missing_404" : wsMeta.trashed ? "trashed" : "parent_mismatch",
+                reason: "workspace_container_missing_or_trashed",
+                recoveryStatus: "repairing"
+              });
+              const repairedWs = await ensureCanonicalSubfolder({
+                accessToken,
+                storedFolderId: activeConn.workspaceRootFolderId,
+                name: `Workspace_${workspaceId}`,
+                parentId: activeConn.rootFolderId,
+                appProps: {
+                  veyloWorkspaceId: workspaceId,
+                  veyloNodeKey: `workspace:${workspaceId}:root`
+                },
+                nodeLabel: `workspace:${workspaceId}:root`,
+                allowMissingOrTrashedRepair: true,
+                checkDuplicateNameUnderParent: true
+              });
+              nextWorkspaceRootFolderId = repairedWs.id;
+              workspaceContainerReplaced = repairedWs.repairedFromMissingOrTrashed;
+              connChanged = connChanged || repairedWs.id !== activeConn.workspaceRootFolderId;
+              if (repairedWs.repairedFromMissingOrTrashed) {
+                if (repairedWs.previousFolderId) replacedFolderIds.add(repairedWs.previousFolderId);
+                repairedFolders.push({
+                  scope: "workspace_root",
+                  folderName: `Workspace_${workspaceId}`,
+                  previousFolderId: repairedWs.previousFolderId,
+                  newFolderId: repairedWs.id,
+                  parentFolderId: activeConn.rootFolderId,
+                  action: repairedWs.recovered ? "recovered_by_app_properties" : "recreated"
+                });
+                logDriveProtectionEvent("[stage2-drive-folder-repaired]", {
+                  workspaceId,
+                  resourceType: "workspace_folder",
+                  previousFolderId: repairedWs.previousFolderId,
+                  newFolderId: repairedWs.id,
+                  operation: "syncWorkspaceNow.repairWorkspaceContainer",
+                  result: repairedWs.recovered ? "recovered_by_app_properties" : "recreated",
+                  reason: "canonical_workspace_container_restored",
+                  recoveryStatus: "repaired"
+                });
+              }
             }
           }
-          if (conn.membersFolderId && conn.membersFolderId !== conn.rootFolderId) {
-            const expectedMembersParent = conn.workspaceRootFolderId || conn.rootFolderId;
-            const memMeta = await driveGetMeta(accessToken, conn.membersFolderId);
-            if (!memMeta || memMeta.trashed || memMeta.mimeType !== DRIVE_FOLDER_MIME || Array.isArray(memMeta.parents) && memMeta.parents.length > 0 && !memMeta.parents.includes(expectedMembersParent)) {
-              throw new DriveFolderRepairError(
-                "DRIVE_FOLDER_REPAIR_REQUIRED",
-                `Workspace Members folder (${conn.membersFolderId}) is missing, trashed, or outside its expected workspace parent.`,
-                { folderId: conn.membersFolderId }
-              );
+          if (nextMembersFolderId && nextMembersFolderId !== activeConn.rootFolderId) {
+            const expectedMembersParent = nextWorkspaceRootFolderId || activeConn.rootFolderId;
+            const memMeta = await driveGetMeta(accessToken, nextMembersFolderId);
+            const memInvalid = !memMeta || memMeta.trashed || memMeta.mimeType !== DRIVE_FOLDER_MIME || Array.isArray(memMeta.parents) && memMeta.parents.length > 0 && !memMeta.parents.includes(expectedMembersParent);
+            if (memInvalid || workspaceContainerReplaced) {
+              logDriveProtectionEvent("[stage2-drive-folder-missing]", {
+                workspaceId,
+                resourceType: "member_folder",
+                resourceId: nextMembersFolderId,
+                operation: "syncWorkspaceNow.verifyMembersContainer",
+                result: !memMeta ? "missing_404" : memMeta.trashed ? "trashed" : "parent_replaced",
+                reason: "members_container_missing_or_trashed",
+                recoveryStatus: "repairing"
+              });
+              const repairedMem = await ensureCanonicalSubfolder({
+                accessToken,
+                storedFolderId: nextMembersFolderId,
+                name: "Members",
+                parentId: expectedMembersParent,
+                appProps: {
+                  veyloWorkspaceId: workspaceId,
+                  veyloNodeKey: `workspace:${workspaceId}:members`
+                },
+                nodeLabel: `workspace:${workspaceId}:members`,
+                allowMissingOrTrashedRepair: true,
+                parentWasReplaced: workspaceContainerReplaced,
+                checkDuplicateNameUnderParent: true
+              });
+              connChanged = connChanged || repairedMem.id !== nextMembersFolderId;
+              nextMembersFolderId = repairedMem.id;
+              if (repairedMem.repairedFromMissingOrTrashed) {
+                if (repairedMem.previousFolderId) replacedFolderIds.add(repairedMem.previousFolderId);
+                repairedFolders.push({
+                  scope: "members",
+                  folderName: "Members",
+                  previousFolderId: repairedMem.previousFolderId,
+                  newFolderId: repairedMem.id,
+                  parentFolderId: expectedMembersParent,
+                  action: repairedMem.recovered ? "recovered_by_app_properties" : "recreated"
+                });
+                logDriveProtectionEvent("[stage2-drive-folder-repaired]", {
+                  workspaceId,
+                  resourceType: "member_folder",
+                  previousFolderId: repairedMem.previousFolderId,
+                  newFolderId: repairedMem.id,
+                  operation: "syncWorkspaceNow.repairMembersContainer",
+                  result: repairedMem.recovered ? "recovered_by_app_properties" : "recreated",
+                  reason: "canonical_members_container_restored",
+                  recoveryStatus: "repaired"
+                });
+              }
+            }
+          }
+          if (connChanged) {
+            activeConn = await options.repository.upsertConnection({
+              workspaceId,
+              rootFolderId: activeConn.rootFolderId,
+              workspaceRootFolderId: nextWorkspaceRootFolderId,
+              membersFolderId: nextMembersFolderId,
+              connectionStatus: activeConn.connectionStatus,
+              googleAccountId: activeConn.googleAccountId,
+              encryptedRefreshTokenReference: activeConn.encryptedRefreshTokenReference,
+              connectedByUserId: activeConn.connectedByUserId,
+              lastError: activeConn.lastError,
+              connectedAt: activeConn.connectedAt,
+              verifiedAt: new Date(nowMs())
+            });
+            if (options.identityRegistry) {
+              await options.identityRegistry.recordWorkspaceDriveIdentity({
+                workspaceId,
+                rootFolderId: activeConn.rootFolderId,
+                workspaceFolderId: activeConn.workspaceRootFolderId || activeConn.rootFolderId,
+                membersFolderId: activeConn.membersFolderId || activeConn.rootFolderId,
+                allowReplace: true
+              });
             }
           }
         } catch (rootErr) {
-          if (rootErr instanceof DriveFolderRepairError || rootErr instanceof DriveIdentityError || rootErr instanceof Stage2DriveAuthError || rootErr && typeof rootErr === "object" && "status" in rootErr && [401, 403, 404, 409, 422].includes(Number(rootErr.status))) {
+          if (rootErr instanceof DriveFolderRepairError || rootErr instanceof DriveIdentityError || rootErr instanceof Stage2DriveAuthError || rootErr instanceof Stage2DriveHttpError && (rootErr.kind === "permission_denied" || rootErr.kind === "auth_expired") || rootErr && typeof rootErr === "object" && "status" in rootErr && [401, 403, 404, 409, 422].includes(Number(rootErr.status))) {
             return handleWorkspaceLevelFailure(rootErr);
           }
         }
@@ -42684,7 +44029,7 @@ Content-Type: ${params.contentType}\r
               pgUserDriveFolderId: member.memberRootFolderId
             });
           }
-          const expectedMemberParent = conn.membersFolderId || conn.rootFolderId;
+          const expectedMemberParent = activeConn.membersFolderId || activeConn.rootFolderId;
           const rolePrefix = member.memberRole === "company_admin" ? "Admin" : "Staff";
           const memberDisplayName = `${rolePrefix}_${safeFolderSeg(member.userId)}`;
           const memberRootRes = await ensureCanonicalSubfolder({
@@ -42713,6 +44058,25 @@ Content-Type: ${params.contentType}\r
               newFolderId: memberRootRes.id,
               parentFolderId: expectedMemberParent,
               action: memberRootRes.recovered ? "recovered_by_app_properties" : "recreated"
+            });
+            logDriveProtectionEvent("[stage2-drive-folder-missing]", {
+              workspaceId,
+              resourceType: "member_folder",
+              resourceId: memberRootRes.previousFolderId,
+              operation: "ensureMemberRootAndCrmPath",
+              result: "missing_or_trashed",
+              reason: "member_root_folder_missing_or_trashed",
+              recoveryStatus: "repairing"
+            });
+            logDriveProtectionEvent("[stage2-drive-folder-repaired]", {
+              workspaceId,
+              resourceType: "member_folder",
+              previousFolderId: memberRootRes.previousFolderId,
+              newFolderId: memberRootRes.id,
+              operation: "ensureMemberRootAndCrmPath",
+              result: memberRootRes.recovered ? "recovered_by_app_properties" : "recreated",
+              reason: "member_root_folder_restored",
+              recoveryStatus: "repaired"
             });
           }
           const crmRes = await ensureCanonicalSubfolder({
@@ -43026,6 +44390,24 @@ Content-Type: ${params.contentType}\r
                   const meta = await driveGetMeta(accessToken, fc.fileId);
                   if (!meta || meta.trashed || Array.isArray(meta.parents) && meta.parents.length > 0 && !meta.parents.includes(fc.expectedParentId)) {
                     needsBaseline = true;
+                    logDriveProtectionEvent("[stage2-drive-file-missing]", {
+                      workspaceId,
+                      resourceType: classifyDriveResourceType({ filename: fc.filename }),
+                      resourceId: fc.fileId,
+                      operation: "syncWorkspaceNow.verifyFiles",
+                      result: !meta ? "missing_404" : meta.trashed ? "trashed" : "parent_replaced",
+                      reason: `${mod}/${fc.filename} missing or inaccessible`,
+                      recoveryStatus: "scheduled_rebuild_from_pg"
+                    });
+                    logDriveProtectionEvent("[stage2-drive-recovery]", {
+                      workspaceId,
+                      resourceType: classifyDriveResourceType({ filename: fc.filename }),
+                      resourceId: fc.fileId,
+                      operation: "syncWorkspaceNow.scheduleBaselineRebuild",
+                      result: "triggered",
+                      reason: `Rebuilding ${mod}/${fc.filename} from verified PostgreSQL records`,
+                      recoveryStatus: "rebuilding"
+                    });
                     pushInaccessibleFile({
                       driveFileId: fc.fileId,
                       filename: fc.filename,
@@ -48838,6 +50220,4810 @@ function createSyncApiRouter(deps) {
   return router;
 }
 
+// src/lib/workspaceLifecycleService.ts
+import crypto31 from "node:crypto";
+var WorkspaceLifecycleError = class extends Error {
+  constructor(status, code, message) {
+    super(message);
+    this.name = "WorkspaceLifecycleError";
+    this.status = status;
+    this.code = code;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+};
+var SENSITIVE_KEY_PATTERN = /token|secret|password|authorization|cookie|totp|refresh|credential|apiKey/i;
+function sanitizeAuditDetails(details) {
+  if (!details) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(details)) {
+    if (SENSITIVE_KEY_PATTERN.test(k)) continue;
+    if (v === null || typeof v === "boolean" || typeof v === "number") {
+      out[k] = v;
+    } else if (typeof v === "string") {
+      out[k] = v.slice(0, 300);
+    }
+  }
+  return out;
+}
+async function recordOwnershipAuditEvent(executor, event) {
+  const id = `aud_${Date.now()}_${crypto31.randomBytes(6).toString("hex")}`;
+  await executor.query(
+    `INSERT INTO workspace_ownership_audit_events (
+       id, workspace_id, transfer_id, actor_uid, previous_admin_uid,
+       new_admin_uid, operation, result, failure_code, details_json
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb)`,
+    [
+      id,
+      event.workspaceId,
+      event.transferId ?? null,
+      event.actorUid,
+      event.previousAdminUid ?? null,
+      event.newAdminUid ?? null,
+      event.operation.slice(0, 120),
+      event.result,
+      event.failureCode ? event.failureCode.slice(0, 80) : null,
+      JSON.stringify(sanitizeAuditDetails(event.details))
+    ]
+  );
+  return id;
+}
+function mapAccountRow(row) {
+  return {
+    uid: String(row.uid),
+    email: String(row.email || ""),
+    displayName: String(row.display_name || ""),
+    accountType: String(row.account_type || "personal"),
+    activeWorkspaceId: row.active_workspace_id ? String(row.active_workspace_id) : null,
+    emailVerified: Boolean(row.email_verified),
+    isPlatformSuperAdmin: Boolean(row.is_platform_super_admin),
+    createdAt: new Date(String(row.created_at)).toISOString(),
+    updatedAt: new Date(String(row.updated_at)).toISOString()
+  };
+}
+function mapWorkspaceRow(row) {
+  return {
+    workspaceId: String(row.workspace_id),
+    name: String(row.name || ""),
+    companyAdminUid: String(row.company_admin_uid || ""),
+    planKey: String(row.plan_key || "unactivated"),
+    subscriptionStatus: String(row.subscription_status || "unactivated"),
+    seatLimit: Number(row.seat_limit || 0),
+    originPaymentId: row.origin_payment_id ? String(row.origin_payment_id) : null,
+    createdFromPurchase: Boolean(row.created_from_purchase),
+    createdAt: new Date(String(row.created_at)).toISOString(),
+    updatedAt: new Date(String(row.updated_at)).toISOString()
+  };
+}
+function mapMembershipRow(row) {
+  return {
+    workspaceId: String(row.workspace_id),
+    userId: String(row.user_id),
+    role: String(row.role),
+    status: String(row.status),
+    email: String(row.email || ""),
+    displayName: String(row.display_name || ""),
+    invitedByUid: row.invited_by_uid ? String(row.invited_by_uid) : null,
+    inviteId: row.invite_id ? String(row.invite_id) : null,
+    joinedAt: new Date(String(row.joined_at)).toISOString(),
+    revokedAt: row.revoked_at ? new Date(String(row.revoked_at)).toISOString() : null,
+    revokedByUid: row.revoked_by_uid ? String(row.revoked_by_uid) : null,
+    updatedAt: new Date(String(row.updated_at)).toISOString()
+  };
+}
+function createWorkspaceLifecycleService(executor) {
+  return {
+    /**
+     * Phase 1A: Registers a personal account ONLY.
+     * NEVER creates a company workspace and NEVER assigns company_admin privileges.
+     */
+    async registerPersonalAccount(input) {
+      const uid = String(input.uid || "").trim();
+      const email = String(input.email || "").trim().toLowerCase().slice(0, 200);
+      if (!uid || !email) {
+        throw new WorkspaceLifecycleError(400, "INVALID_ACCOUNT_INPUT", "uid and email are required.");
+      }
+      const displayName = String(input.displayName || email.split("@")[0] || "Veylo User").trim().slice(0, 120);
+      const existing = await executor.query(
+        `SELECT * FROM workspace_accounts WHERE uid = $1`,
+        [uid]
+      );
+      if (existing.rows[0]) {
+        const updated = await executor.query(
+          `UPDATE workspace_accounts
+           SET email = $2,
+               display_name = CASE WHEN $3 <> '' THEN $3 ELSE display_name END,
+               email_verified = email_verified OR $4,
+               updated_at = NOW()
+           WHERE uid = $1
+           RETURNING *`,
+          [uid, email, displayName, Boolean(input.emailVerified)]
+        );
+        return { account: mapAccountRow(updated.rows[0]), created: false };
+      }
+      const inserted = await executor.query(
+        `INSERT INTO workspace_accounts (
+           uid, email, display_name, account_type, active_workspace_id, email_verified, is_platform_super_admin
+         ) VALUES ($1, $2, $3, 'personal', NULL, $4, FALSE)
+         ON CONFLICT (uid) DO UPDATE SET updated_at = NOW()
+         RETURNING *`,
+        [uid, email, displayName, Boolean(input.emailVerified)]
+      );
+      await recordOwnershipAuditEvent(executor, {
+        workspaceId: `_personal:${uid}`,
+        actorUid: uid,
+        operation: "personal_account_registered",
+        result: "succeeded",
+        details: { emailVerified: Boolean(input.emailVerified) }
+      });
+      return { account: mapAccountRow(inserted.rows[0]), created: true };
+    },
+    /**
+     * Phase 1B: Creates EXACTLY ONE company workspace when a verified payment succeeds.
+     * - Pending or failed payments NEVER create a workspace.
+     * - Duplicate payment webhooks are strictly idempotent (return existing workspace).
+     * - Assigns the purchaser's existing UID as initial company_admin.
+     */
+    async createCompanyWorkspaceFromVerifiedPayment(input) {
+      const paymentId = String(input.paymentId || "").trim();
+      const purchaserUid = String(input.purchaserUid || "").trim();
+      if (!paymentId || !purchaserUid) {
+        throw new WorkspaceLifecycleError(
+          400,
+          "INVALID_PAYMENT_INPUT",
+          "paymentId and purchaserUid are required."
+        );
+      }
+      if (input.paymentStatus !== "succeeded") {
+        await recordOwnershipAuditEvent(executor, {
+          workspaceId: `_personal:${purchaserUid}`,
+          actorUid: purchaserUid,
+          operation: "workspace_creation_skipped_unpaid",
+          result: "blocked",
+          failureCode: input.paymentStatus === "pending" ? "PAYMENT_PENDING" : "PAYMENT_FAILED",
+          details: { paymentId, planKey: input.planKey }
+        });
+        return { created: false, duplicate: false, workspace: null, membership: null };
+      }
+      const seatLimit = Math.max(0, Math.floor(Number(input.seatLimit) || 0));
+      const cleanEmail = String(input.purchaserEmail || "").trim().toLowerCase().slice(0, 200);
+      const cleanName = String(
+        input.purchaserDisplayName || cleanEmail.split("@")[0] || "Company Admin"
+      ).trim().slice(0, 120);
+      const wsName = String(input.workspaceName || `${cleanName}'s Company`).trim().slice(0, 120);
+      const lockOutcome = await runAdvisoryLockTransaction(
+        executor,
+        `ws_payment:${paymentId}`,
+        async (tx) => {
+          const existingPay = await tx.query(
+            `SELECT * FROM workspace_processed_payments WHERE payment_id = $1`,
+            [paymentId]
+          );
+          if (existingPay.rows[0]) {
+            const existingWsId = String(existingPay.rows[0].workspace_id);
+            const wsRes = await tx.query(
+              `SELECT * FROM workspace_records WHERE workspace_id = $1`,
+              [existingWsId]
+            );
+            const memRes = await tx.query(
+              `SELECT * FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2`,
+              [existingWsId, purchaserUid]
+            );
+            return {
+              created: false,
+              duplicate: true,
+              workspace: wsRes.rows[0] ? mapWorkspaceRow(wsRes.rows[0]) : null,
+              membership: memRes.rows[0] ? mapMembershipRow(memRes.rows[0]) : null
+            };
+          }
+          const existingAcct = await tx.query(
+            `SELECT uid FROM workspace_accounts WHERE uid = $1`,
+            [purchaserUid]
+          );
+          if (existingAcct.rows[0]) {
+            await tx.query(
+              `UPDATE workspace_accounts
+               SET email = $2,
+                   display_name = CASE WHEN $3 <> '' THEN $3 ELSE display_name END,
+                   email_verified = TRUE,
+                   updated_at = NOW()
+               WHERE uid = $1`,
+              [purchaserUid, cleanEmail, cleanName]
+            );
+          } else {
+            await tx.query(
+              `INSERT INTO workspace_accounts (
+                 uid, email, display_name, account_type, active_workspace_id, email_verified, is_platform_super_admin
+               ) VALUES ($1, $2, $3, 'personal', NULL, TRUE, FALSE)
+               ON CONFLICT (uid) DO UPDATE SET updated_at = NOW()`,
+              [purchaserUid, cleanEmail, cleanName]
+            );
+            await recordOwnershipAuditEvent(tx, {
+              workspaceId: `_personal:${purchaserUid}`,
+              actorUid: purchaserUid,
+              operation: "personal_account_registered",
+              result: "succeeded",
+              details: { emailVerified: true, source: "verified_payment" }
+            });
+          }
+          const wsId = input.preferredWorkspaceId && /^[A-Za-z0-9_-]{3,128}$/.test(input.preferredWorkspaceId) ? input.preferredWorkspaceId : `ws_${crypto31.createHash("sha256").update(`${purchaserUid}:${paymentId}`).digest("hex").slice(0, 20)}`;
+          const existingWs = await tx.query(
+            `SELECT * FROM workspace_records WHERE workspace_id = $1`,
+            [wsId]
+          );
+          if (existingWs.rows[0]) {
+            const currentAdminUid = String(existingWs.rows[0].company_admin_uid);
+            if (currentAdminUid !== purchaserUid) {
+              throw new WorkspaceLifecycleError(
+                409,
+                "WORKSPACE_OWNERSHIP_CONFLICT",
+                "Workspace already exists under a different Company Admin."
+              );
+            }
+            await tx.query(
+              `INSERT INTO workspace_processed_payments (
+                 payment_id, workspace_id, purchaser_uid, plan_key, seat_limit, status
+               ) VALUES ($1,$2,$3,$4,$5,'succeeded')
+               ON CONFLICT (payment_id) DO NOTHING`,
+              [paymentId, wsId, purchaserUid, input.planKey, seatLimit]
+            );
+            const memRes = await tx.query(
+              `SELECT * FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2`,
+              [wsId, purchaserUid]
+            );
+            return {
+              created: false,
+              duplicate: true,
+              workspace: mapWorkspaceRow(existingWs.rows[0]),
+              membership: memRes.rows[0] ? mapMembershipRow(memRes.rows[0]) : null
+            };
+          }
+          const wsInsert = await tx.query(
+            `INSERT INTO workspace_records (
+               workspace_id, name, company_admin_uid, plan_key, subscription_status,
+               seat_limit, origin_payment_id, created_from_purchase
+             ) VALUES ($1,$2,$3,$4,'active',$5,$6,TRUE)
+             RETURNING *`,
+            [wsId, wsName, purchaserUid, input.planKey, seatLimit, paymentId]
+          );
+          const memInsert = await tx.query(
+            `INSERT INTO workspace_memberships (
+               workspace_id, user_id, role, status, email, display_name
+             ) VALUES ($1,$2,'company_admin','active',$3,$4)
+             RETURNING *`,
+            [wsId, purchaserUid, cleanEmail, cleanName]
+          );
+          await tx.query(
+            `INSERT INTO workspace_processed_payments (
+               payment_id, workspace_id, purchaser_uid, plan_key, seat_limit, status
+             ) VALUES ($1,$2,$3,$4,$5,'succeeded')`,
+            [paymentId, wsId, purchaserUid, input.planKey, seatLimit]
+          );
+          await tx.query(
+            `UPDATE workspace_accounts
+             SET account_type = 'company_admin',
+                 active_workspace_id = $2,
+                 updated_at = NOW()
+             WHERE uid = $1`,
+            [purchaserUid, wsId]
+          );
+          await recordOwnershipAuditEvent(tx, {
+            workspaceId: wsId,
+            actorUid: purchaserUid,
+            newAdminUid: purchaserUid,
+            operation: "workspace_created_from_payment",
+            result: "succeeded",
+            details: { paymentId, planKey: input.planKey, seatLimit }
+          });
+          return {
+            created: true,
+            duplicate: false,
+            workspace: mapWorkspaceRow(wsInsert.rows[0]),
+            membership: mapMembershipRow(memInsert.rows[0])
+          };
+        }
+      );
+      if (!lockOutcome.acquired || !lockOutcome.result) {
+        throw new WorkspaceLifecycleError(
+          409,
+          "WORKSPACE_PAYMENT_IN_PROGRESS",
+          "Workspace activation for this payment is already in progress. Please retry."
+        );
+      }
+      return lockOutcome.result;
+    },
+    async getAccount(uid) {
+      const res = await executor.query(
+        `SELECT * FROM workspace_accounts WHERE uid = $1`,
+        [uid]
+      );
+      return res.rows[0] ? mapAccountRow(res.rows[0]) : null;
+    },
+    async getWorkspace(workspaceId) {
+      const res = await executor.query(
+        `SELECT * FROM workspace_records WHERE workspace_id = $1`,
+        [workspaceId]
+      );
+      return res.rows[0] ? mapWorkspaceRow(res.rows[0]) : null;
+    },
+    async getMembership(workspaceId, userId) {
+      const res = await executor.query(
+        `SELECT * FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2`,
+        [workspaceId, userId]
+      );
+      return res.rows[0] ? mapMembershipRow(res.rows[0]) : null;
+    },
+    async listUserWorkspaces(uid) {
+      const res = await executor.query(
+        `SELECT w.*, m.user_id, m.role, m.status, m.email AS mem_email,
+                m.display_name AS mem_display_name, m.invited_by_uid, m.invite_id,
+                m.joined_at, m.revoked_at, m.revoked_by_uid, m.updated_at AS mem_updated_at
+         FROM workspace_memberships m
+         JOIN workspace_records w ON w.workspace_id = m.workspace_id
+         WHERE m.user_id = $1 AND m.status = 'active'
+         ORDER BY m.joined_at ASC`,
+        [uid]
+      );
+      return res.rows.map((r) => ({
+        workspace: mapWorkspaceRow(r),
+        membership: {
+          workspaceId: String(r.workspace_id),
+          userId: String(r.user_id),
+          role: String(r.role),
+          status: String(r.status),
+          email: String(r.mem_email || ""),
+          displayName: String(r.mem_display_name || ""),
+          invitedByUid: r.invited_by_uid ? String(r.invited_by_uid) : null,
+          inviteId: r.invite_id ? String(r.invite_id) : null,
+          joinedAt: new Date(String(r.joined_at)).toISOString(),
+          revokedAt: r.revoked_at ? new Date(String(r.revoked_at)).toISOString() : null,
+          revokedByUid: r.revoked_by_uid ? String(r.revoked_by_uid) : null,
+          updatedAt: new Date(String(r.mem_updated_at)).toISOString()
+        }
+      }));
+    },
+    /**
+     * Phase 1I: Server-side validated workspace switching.
+     * Supports switching back to personal scope (targetWorkspaceId = null)
+     * or to an active company workspace the user actually belongs to.
+     */
+    async switchActiveWorkspace(input) {
+      if (!input.targetWorkspaceId) {
+        await executor.query(
+          `UPDATE workspace_accounts SET active_workspace_id = NULL, updated_at = NOW() WHERE uid = $1`,
+          [input.uid]
+        );
+        return { activeWorkspaceId: null, scope: "personal", role: "personal" };
+      }
+      const mem = await this.getMembership(input.targetWorkspaceId, input.uid);
+      if (!mem || mem.status !== "active") {
+        throw new WorkspaceLifecycleError(
+          403,
+          "WORKSPACE_ACCESS_DENIED",
+          "Forbidden: you are not an active member of the requested workspace."
+        );
+      }
+      await executor.query(
+        `UPDATE workspace_accounts SET active_workspace_id = $2, updated_at = NOW() WHERE uid = $1`,
+        [input.uid, input.targetWorkspaceId]
+      );
+      return {
+        activeWorkspaceId: input.targetWorkspaceId,
+        scope: "company",
+        role: mem.role
+      };
+    },
+    async assertActiveMember(workspaceId, userId, opts) {
+      const mem = await this.getMembership(workspaceId, userId);
+      if (!mem || mem.status !== "active") {
+        throw new WorkspaceLifecycleError(
+          403,
+          "WORKSPACE_ACCESS_DENIED",
+          "Forbidden: active workspace membership is required."
+        );
+      }
+      if (opts?.requireAdmin && mem.role !== "company_admin") {
+        throw new WorkspaceLifecycleError(
+          403,
+          "COMPANY_ADMIN_REQUIRED",
+          "Forbidden: only the active Company Admin may perform this action."
+        );
+      }
+      return mem;
+    }
+  };
+}
+
+// src/lib/workspaceInviteService.ts
+import crypto32 from "node:crypto";
+var CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+var WorkspaceInviteError = class extends WorkspaceLifecycleError {
+  constructor(status, code, message) {
+    super(status, code, message);
+    this.name = "WorkspaceInviteError";
+  }
+};
+function normalizeInviteCode(raw) {
+  return String(raw || "").trim().toUpperCase().replace(/\s+/g, "");
+}
+function hashInviteCode(raw) {
+  const normalized = normalizeInviteCode(raw);
+  return crypto32.createHash("sha256").update(`veylo_invite_v1:${normalized}`).digest("hex");
+}
+function generateInviteCode() {
+  const bytes = crypto32.randomBytes(12);
+  let chars = "";
+  for (let i = 0; i < 12; i += 1) {
+    chars += CODE_ALPHABET[bytes[i] % CODE_ALPHABET.length];
+  }
+  return `VYL-${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8, 12)}`;
+}
+function mapInviteRow(row) {
+  const rawStatus = String(row.status || "active");
+  const expiresAtIso = new Date(String(row.expires_at)).toISOString();
+  const effectiveStatus = rawStatus === "active" && new Date(expiresAtIso).getTime() <= Date.now() ? "expired" : rawStatus;
+  return {
+    id: String(row.id),
+    workspaceId: String(row.workspace_id),
+    codePrefix: String(row.code_prefix || ""),
+    boundEmail: row.bound_email ? String(row.bound_email) : null,
+    assignedRole: "company_staff",
+    maxUses: Number(row.max_uses || 1),
+    usedCount: Number(row.used_count || 0),
+    status: effectiveStatus,
+    createdByUid: String(row.created_by_uid),
+    expiresAt: expiresAtIso,
+    revokedAt: row.revoked_at ? new Date(String(row.revoked_at)).toISOString() : null,
+    revokedByUid: row.revoked_by_uid ? String(row.revoked_by_uid) : null,
+    createdAt: new Date(String(row.created_at)).toISOString()
+  };
+}
+function createWorkspaceInviteService(executor) {
+  const lifecycle = createWorkspaceLifecycleService(executor);
+  async function countActiveStaff(workspaceId) {
+    const res = await executor.query(
+      `SELECT COUNT(*)::text AS cnt
+       FROM workspace_memberships
+       WHERE workspace_id = $1 AND role = 'company_staff' AND status = 'active'`,
+      [workspaceId]
+    );
+    return Number(res.rows[0]?.cnt || 0);
+  }
+  return {
+    /**
+     * Company Admin creates a hashed single-use or multi-use Staff invitation code.
+     * Plaintext code is returned ONCE upon creation and never persisted.
+     */
+    async createInviteCode(input) {
+      const workspaceId = String(input.workspaceId || "").trim();
+      const callerUid = String(input.callerUid || "").trim();
+      if (!workspaceId || !callerUid) {
+        throw new WorkspaceInviteError(400, "INVALID_INPUT", "workspaceId and callerUid are required.");
+      }
+      await lifecycle.assertActiveMember(workspaceId, callerUid, { requireAdmin: true });
+      const ws = await lifecycle.getWorkspace(workspaceId);
+      if (!ws) {
+        throw new WorkspaceInviteError(404, "WORKSPACE_NOT_FOUND", "Workspace not found.");
+      }
+      if (ws.subscriptionStatus !== "active") {
+        throw new WorkspaceInviteError(
+          403,
+          "WORKSPACE_INACTIVE",
+          "An active workspace subscription is required to create Staff invitations."
+        );
+      }
+      const maxUses = Math.min(500, Math.max(1, Math.floor(Number(input.maxUses ?? 1) || 1)));
+      const expiresInDays = Math.min(90, Math.max(1, Math.floor(Number(input.expiresInDays ?? 7) || 7)));
+      const boundEmail = input.boundEmail ? String(input.boundEmail).trim().toLowerCase().slice(0, 200) || null : null;
+      if (boundEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(boundEmail)) {
+        throw new WorkspaceInviteError(400, "INVALID_EMAIL", "boundEmail must be a valid email address.");
+      }
+      const rawCode = generateInviteCode();
+      const codeHash = hashInviteCode(rawCode);
+      const codePrefix = rawCode.slice(0, 8);
+      const inviteId = `inv_${Date.now()}_${crypto32.randomBytes(6).toString("hex")}`;
+      const expiresAt = new Date(Date.now() + expiresInDays * 24 * 60 * 60 * 1e3).toISOString();
+      const inserted = await executor.query(
+        `INSERT INTO workspace_invite_codes (
+           id, workspace_id, code_hash, code_prefix, bound_email,
+           assigned_role, max_uses, used_count, status, created_by_uid, expires_at
+         ) VALUES ($1,$2,$3,$4,$5,'company_staff',$6,0,'active',$7,$8::timestamptz)
+         RETURNING *`,
+        [inviteId, workspaceId, codeHash, codePrefix, boundEmail, maxUses, callerUid, expiresAt]
+      );
+      await recordOwnershipAuditEvent(executor, {
+        workspaceId,
+        actorUid: callerUid,
+        operation: "invite_code_created",
+        result: "succeeded",
+        details: { inviteId, maxUses, expiresInDays, emailBound: Boolean(boundEmail) }
+      });
+      return { invite: mapInviteRow(inserted.rows[0]), code: rawCode };
+    },
+    async listInviteCodes(input) {
+      await lifecycle.assertActiveMember(input.workspaceId, input.callerUid, { requireAdmin: true });
+      const res = await executor.query(
+        `SELECT * FROM workspace_invite_codes
+         WHERE workspace_id = $1
+         ORDER BY created_at DESC`,
+        [input.workspaceId]
+      );
+      return res.rows.map(mapInviteRow);
+    },
+    async revokeInviteCode(input) {
+      const { inviteId, workspaceId, callerUid } = input;
+      await lifecycle.assertActiveMember(workspaceId, callerUid, { requireAdmin: true });
+      const updated = await executor.query(
+        `UPDATE workspace_invite_codes
+         SET status = 'revoked',
+             revoked_at = NOW(),
+             revoked_by_uid = $3,
+             updated_at = NOW()
+         WHERE id = $1 AND workspace_id = $2 AND status <> 'revoked'
+         RETURNING *`,
+        [inviteId, workspaceId, callerUid]
+      );
+      if (!updated.rows[0]) {
+        const existing = await executor.query(
+          `SELECT * FROM workspace_invite_codes WHERE id = $1 AND workspace_id = $2`,
+          [inviteId, workspaceId]
+        );
+        if (!existing.rows[0]) {
+          throw new WorkspaceInviteError(404, "INVITE_NOT_FOUND", "Invitation code not found.");
+        }
+        return mapInviteRow(existing.rows[0]);
+      }
+      await recordOwnershipAuditEvent(executor, {
+        workspaceId,
+        actorUid: callerUid,
+        operation: "invite_code_revoked",
+        result: "succeeded",
+        details: { inviteId }
+      });
+      return mapInviteRow(updated.rows[0]);
+    },
+    /**
+     * Read-only preview before joining. Never accepts client workspaceId or role.
+     */
+    async validateInviteCode(input) {
+      const normalized = normalizeInviteCode(input.code);
+      if (!normalized || normalized.length < 8) {
+        return {
+          valid: false,
+          canJoin: false,
+          reasonCode: "INVITE_NOT_FOUND",
+          reasonMessage: "Enter a valid invitation code."
+        };
+      }
+      const codeHash = hashInviteCode(normalized);
+      const res = await executor.query(
+        `SELECT * FROM workspace_invite_codes WHERE code_hash = $1`,
+        [codeHash]
+      );
+      const row = res.rows[0];
+      if (!row) {
+        return {
+          valid: false,
+          canJoin: false,
+          reasonCode: "INVITE_NOT_FOUND",
+          reasonMessage: "Invitation code was not found or is invalid."
+        };
+      }
+      const invite = mapInviteRow(row);
+      const ws = await lifecycle.getWorkspace(invite.workspaceId);
+      if (!ws || ws.subscriptionStatus !== "active") {
+        return {
+          valid: false,
+          canJoin: false,
+          reasonCode: "WORKSPACE_INACTIVE",
+          reasonMessage: "This company workspace is not currently active."
+        };
+      }
+      if (invite.status === "revoked") {
+        return {
+          valid: false,
+          canJoin: false,
+          reasonCode: "INVITE_REVOKED",
+          reasonMessage: "This invitation code has been revoked."
+        };
+      }
+      if (invite.status === "expired") {
+        return {
+          valid: false,
+          canJoin: false,
+          reasonCode: "INVITE_EXPIRED",
+          reasonMessage: "This invitation code has expired."
+        };
+      }
+      if (invite.status === "exhausted" || invite.usedCount >= invite.maxUses) {
+        return {
+          valid: false,
+          canJoin: false,
+          reasonCode: "INVITE_EXHAUSTED",
+          reasonMessage: "This invitation code has reached its maximum number of uses."
+        };
+      }
+      const cleanCallerEmail = String(input.callerEmail || "").trim().toLowerCase();
+      if (invite.boundEmail && invite.boundEmail !== cleanCallerEmail) {
+        return {
+          valid: false,
+          canJoin: false,
+          reasonCode: "EMAIL_MISMATCH",
+          reasonMessage: `This invitation is bound to a different email address.`
+        };
+      }
+      const existingMem = await lifecycle.getMembership(invite.workspaceId, input.callerUid);
+      const activeStaffCount = await countActiveStaff(invite.workspaceId);
+      if (existingMem && existingMem.status === "active") {
+        return {
+          valid: true,
+          canJoin: false,
+          reasonCode: "ALREADY_MEMBER",
+          reasonMessage: "You are already an active member of this company workspace.",
+          workspaceId: ws.workspaceId,
+          workspaceName: ws.name,
+          assignedRole: "company_staff",
+          seatLimit: ws.seatLimit,
+          activeStaffCount,
+          expiresAt: invite.expiresAt,
+          boundEmail: invite.boundEmail
+        };
+      }
+      if (activeStaffCount >= ws.seatLimit) {
+        return {
+          valid: true,
+          canJoin: false,
+          reasonCode: "SEAT_LIMIT_REACHED",
+          reasonMessage: "All Staff seats in this company workspace are currently occupied.",
+          workspaceId: ws.workspaceId,
+          workspaceName: ws.name,
+          assignedRole: "company_staff",
+          seatLimit: ws.seatLimit,
+          activeStaffCount,
+          expiresAt: invite.expiresAt,
+          boundEmail: invite.boundEmail
+        };
+      }
+      return {
+        valid: true,
+        canJoin: true,
+        reasonCode: "OK",
+        reasonMessage: `You can join ${ws.name} as Company Staff.`,
+        workspaceId: ws.workspaceId,
+        workspaceName: ws.name,
+        assignedRole: "company_staff",
+        seatLimit: ws.seatLimit,
+        activeStaffCount,
+        expiresAt: invite.expiresAt,
+        boundEmail: invite.boundEmail
+      };
+    },
+    /**
+     * Redeems a valid invitation code for an already-authenticated user.
+     * - Preserves existing user UID & personal data.
+     * - NEVER accepts workspaceId or role from the caller.
+     * - Serializes concurrent final-seat joins via PG advisory lock on workspaceId.
+     * - Strictly assigns role='company_staff'.
+     */
+    async joinWithInviteCode(input) {
+      const callerUid = String(input.callerUid || "").trim();
+      const callerEmail = String(input.callerEmail || "").trim().toLowerCase().slice(0, 200);
+      if (!callerUid || !callerEmail) {
+        throw new WorkspaceInviteError(400, "INVALID_CALLER", "Authenticated user identity is required.");
+      }
+      if (!input.emailVerified) {
+        throw new WorkspaceInviteError(
+          403,
+          "EMAIL_NOT_VERIFIED",
+          "Verify your email address before joining a company workspace."
+        );
+      }
+      const normalized = normalizeInviteCode(input.code);
+      if (!normalized || normalized.length < 8) {
+        throw new WorkspaceInviteError(400, "INVALID_INVITE_CODE", "Enter a valid invitation code.");
+      }
+      const codeHash = hashInviteCode(normalized);
+      const lookupRes = await executor.query(
+        `SELECT * FROM workspace_invite_codes WHERE code_hash = $1`,
+        [codeHash]
+      );
+      if (!lookupRes.rows[0]) {
+        throw new WorkspaceInviteError(404, "INVITE_NOT_FOUND", "Invitation code was not found.");
+      }
+      const resolvedWorkspaceId = String(lookupRes.rows[0].workspace_id);
+      const lockOutcome = await runAdvisoryLockTransaction(
+        executor,
+        `ws_invite_seat:${resolvedWorkspaceId}`,
+        async (tx) => {
+          const invRes = await tx.query(
+            `SELECT * FROM workspace_invite_codes WHERE code_hash = $1`,
+            [codeHash]
+          );
+          const invRow = invRes.rows[0];
+          if (!invRow) {
+            throw new WorkspaceInviteError(404, "INVITE_NOT_FOUND", "Invitation code was not found.");
+          }
+          const invite = mapInviteRow(invRow);
+          const wsRes = await tx.query(
+            `SELECT * FROM workspace_records WHERE workspace_id = $1`,
+            [invite.workspaceId]
+          );
+          const wsRow = wsRes.rows[0];
+          if (!wsRow || String(wsRow.subscription_status) !== "active") {
+            throw new WorkspaceInviteError(
+              403,
+              "WORKSPACE_INACTIVE",
+              "This company workspace is not currently active."
+            );
+          }
+          if (invite.status === "revoked") {
+            throw new WorkspaceInviteError(410, "INVITE_REVOKED", "This invitation code has been revoked.");
+          }
+          if (invite.status === "expired") {
+            throw new WorkspaceInviteError(410, "INVITE_EXPIRED", "This invitation code has expired.");
+          }
+          if (invite.boundEmail && invite.boundEmail !== callerEmail) {
+            throw new WorkspaceInviteError(
+              403,
+              "EMAIL_MISMATCH",
+              "This invitation code is bound to a different email address."
+            );
+          }
+          const memRes = await tx.query(
+            `SELECT * FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2`,
+            [invite.workspaceId, callerUid]
+          );
+          if (memRes.rows[0] && String(memRes.rows[0].status) === "active") {
+            const existingRole = String(memRes.rows[0].role);
+            return {
+              workspace: {
+                workspaceId: String(wsRow.workspace_id),
+                name: String(wsRow.name || ""),
+                companyAdminUid: String(wsRow.company_admin_uid || ""),
+                planKey: String(wsRow.plan_key || "unactivated"),
+                subscriptionStatus: String(wsRow.subscription_status),
+                seatLimit: Number(wsRow.seat_limit || 0),
+                originPaymentId: wsRow.origin_payment_id ? String(wsRow.origin_payment_id) : null,
+                createdFromPurchase: Boolean(wsRow.created_from_purchase),
+                createdAt: new Date(String(wsRow.created_at)).toISOString(),
+                updatedAt: new Date(String(wsRow.updated_at)).toISOString()
+              },
+              membership: {
+                workspaceId: String(memRes.rows[0].workspace_id),
+                userId: String(memRes.rows[0].user_id),
+                role: existingRole,
+                status: "active",
+                email: String(memRes.rows[0].email || ""),
+                displayName: String(memRes.rows[0].display_name || ""),
+                invitedByUid: memRes.rows[0].invited_by_uid ? String(memRes.rows[0].invited_by_uid) : null,
+                inviteId: memRes.rows[0].invite_id ? String(memRes.rows[0].invite_id) : null,
+                joinedAt: new Date(String(memRes.rows[0].joined_at)).toISOString(),
+                revokedAt: null,
+                revokedByUid: null,
+                updatedAt: new Date(String(memRes.rows[0].updated_at)).toISOString()
+              },
+              alreadyMember: true
+            };
+          }
+          if (invite.status === "exhausted" || invite.usedCount >= invite.maxUses) {
+            throw new WorkspaceInviteError(
+              409,
+              "INVITE_EXHAUSTED",
+              "This invitation code has reached its maximum number of uses."
+            );
+          }
+          const seatLimit = Number(wsRow.seat_limit || 0);
+          const staffCountRes = await tx.query(
+            `SELECT COUNT(*)::text AS cnt
+               FROM workspace_memberships
+               WHERE workspace_id = $1 AND role = 'company_staff' AND status = 'active'`,
+            [invite.workspaceId]
+          );
+          const activeStaffCount = Number(staffCountRes.rows[0]?.cnt || 0);
+          if (activeStaffCount >= seatLimit) {
+            await recordOwnershipAuditEvent(tx, {
+              workspaceId: invite.workspaceId,
+              actorUid: callerUid,
+              operation: "invite_join_blocked",
+              result: "blocked",
+              failureCode: "SEAT_LIMIT_REACHED",
+              details: { inviteId: invite.id, seatLimit, activeStaffCount }
+            });
+            throw new WorkspaceInviteError(
+              409,
+              "SEAT_LIMIT_REACHED",
+              "All Staff seats in this company workspace are currently occupied."
+            );
+          }
+          const displayName = String(
+            input.callerDisplayName || callerEmail.split("@")[0] || "Staff Member"
+          ).trim().slice(0, 120);
+          await tx.query(
+            `INSERT INTO workspace_accounts (
+                 uid, email, display_name, account_type, active_workspace_id, email_verified, is_platform_super_admin
+               ) VALUES ($1, $2, $3, 'company_member', $4, TRUE, FALSE)
+               ON CONFLICT (uid) DO UPDATE SET
+                 email = EXCLUDED.email,
+                 email_verified = TRUE,
+                 account_type = CASE
+                   WHEN workspace_accounts.account_type = 'company_admin' THEN 'company_admin'
+                   ELSE 'company_member'
+                 END,
+                 active_workspace_id = $4,
+                 updated_at = NOW()`,
+            [callerUid, callerEmail, displayName, invite.workspaceId]
+          );
+          const upsertedMem = await tx.query(
+            `INSERT INTO workspace_memberships (
+                 workspace_id, user_id, role, status, email, display_name,
+                 invited_by_uid, invite_id, joined_at, revoked_at, revoked_by_uid, updated_at
+               ) VALUES ($1, $2, 'company_staff', 'active', $3, $4, $5, $6, NOW(), NULL, NULL, NOW())
+               ON CONFLICT (workspace_id, user_id) DO UPDATE SET
+                 role = 'company_staff',
+                 status = 'active',
+                 email = EXCLUDED.email,
+                 display_name = EXCLUDED.display_name,
+                 invited_by_uid = EXCLUDED.invited_by_uid,
+                 invite_id = EXCLUDED.invite_id,
+                 revoked_at = NULL,
+                 revoked_by_uid = NULL,
+                 updated_at = NOW()
+               RETURNING *`,
+            [invite.workspaceId, callerUid, callerEmail, displayName, invite.createdByUid, invite.id]
+          );
+          const nextUsed = invite.usedCount + 1;
+          const nextStatus = nextUsed >= invite.maxUses ? "exhausted" : "active";
+          await tx.query(
+            `UPDATE workspace_invite_codes
+               SET used_count = $2,
+                   status = $3,
+                   updated_at = NOW()
+               WHERE id = $1`,
+            [invite.id, nextUsed, nextStatus]
+          );
+          await tx.query(
+            `INSERT INTO workspace_invite_redemptions (invite_id, workspace_id, user_id)
+               VALUES ($1, $2, $3)
+               ON CONFLICT (invite_id, user_id) DO NOTHING`,
+            [invite.id, invite.workspaceId, callerUid]
+          );
+          await recordOwnershipAuditEvent(tx, {
+            workspaceId: invite.workspaceId,
+            actorUid: callerUid,
+            operation: "invite_code_redeemed",
+            result: "succeeded",
+            details: {
+              inviteId: invite.id,
+              assignedRole: "company_staff",
+              usedCount: nextUsed,
+              maxUses: invite.maxUses
+            }
+          });
+          const m = upsertedMem.rows[0];
+          return {
+            workspace: {
+              workspaceId: String(wsRow.workspace_id),
+              name: String(wsRow.name || ""),
+              companyAdminUid: String(wsRow.company_admin_uid || ""),
+              planKey: String(wsRow.plan_key || "unactivated"),
+              subscriptionStatus: String(wsRow.subscription_status),
+              seatLimit: Number(wsRow.seat_limit || 0),
+              originPaymentId: wsRow.origin_payment_id ? String(wsRow.origin_payment_id) : null,
+              createdFromPurchase: Boolean(wsRow.created_from_purchase),
+              createdAt: new Date(String(wsRow.created_at)).toISOString(),
+              updatedAt: new Date(String(wsRow.updated_at)).toISOString()
+            },
+            membership: {
+              workspaceId: String(m.workspace_id),
+              userId: String(m.user_id),
+              role: "company_staff",
+              status: "active",
+              email: String(m.email || ""),
+              displayName: String(m.display_name || ""),
+              invitedByUid: m.invited_by_uid ? String(m.invited_by_uid) : null,
+              inviteId: m.invite_id ? String(m.invite_id) : null,
+              joinedAt: new Date(String(m.joined_at)).toISOString(),
+              revokedAt: null,
+              revokedByUid: null,
+              updatedAt: new Date(String(m.updated_at)).toISOString()
+            },
+            alreadyMember: false
+          };
+        }
+      );
+      if (!lockOutcome.acquired || !lockOutcome.result) {
+        throw new WorkspaceInviteError(
+          409,
+          "INVITE_JOIN_BUSY",
+          "Another team join is being processed right now. Please retry."
+        );
+      }
+      return lockOutcome.result;
+    }
+  };
+}
+
+// src/lib/adminTransferService.ts
+import crypto34 from "node:crypto";
+
+// src/lib/workspaceAuthorityOutboxService.ts
+import crypto33 from "node:crypto";
+function mapOutboxRow(row) {
+  let payload = {};
+  if (row.payload_json && typeof row.payload_json === "object") {
+    payload = row.payload_json;
+  } else if (typeof row.payload_json === "string") {
+    try {
+      payload = JSON.parse(row.payload_json);
+    } catch {
+      payload = {};
+    }
+  }
+  return {
+    id: String(row.id),
+    operationType: String(row.operation_type),
+    workspaceId: String(row.workspace_id),
+    entityId: String(row.entity_id),
+    actorUid: String(row.actor_uid),
+    targetUid: String(row.target_uid),
+    payload,
+    status: String(row.status),
+    attempts: Number(row.attempts || 0),
+    maxAttempts: Number(row.max_attempts || 8),
+    nextRetryAt: new Date(String(row.next_retry_at)).toISOString(),
+    lastAttemptAt: row.last_attempt_at ? new Date(String(row.last_attempt_at)).toISOString() : null,
+    leaseOwner: row.lease_owner ? String(row.lease_owner) : null,
+    leaseExpiresAt: row.lease_expires_at ? new Date(String(row.lease_expires_at)).toISOString() : null,
+    firestoreSynced: Boolean(row.firestore_synced),
+    claimsUpdated: Boolean(row.claims_updated),
+    tokensRevoked: Boolean(row.tokens_revoked),
+    lastErrorCode: row.last_error_code ? String(row.last_error_code) : null,
+    lastErrorMessage: row.last_error_message ? String(row.last_error_message) : null,
+    createdAt: new Date(String(row.created_at)).toISOString(),
+    updatedAt: new Date(String(row.updated_at)).toISOString(),
+    completedAt: row.completed_at ? new Date(String(row.completed_at)).toISOString() : null
+  };
+}
+function sanitizeOutboxErrorMessage(err) {
+  const code = err && typeof err === "object" && "code" in err && typeof err.code === "string" ? String(err.code).slice(0, 80) : "EXTERNAL_SYNC_FAILED";
+  const raw = err instanceof Error ? err.message : String(err || "External synchronization failed.");
+  const safe = redactSecretsForLog(raw).replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]").replace(/AIza[0-9A-Za-z_-]{20,}/g, "[REDACTED_API_KEY]").replace(/ya29\.[0-9A-Za-z._-]+/g, "[REDACTED_OAUTH_TOKEN]").slice(0, 280);
+  return { code, message: safe || "External synchronization failed." };
+}
+function computeBoundedBackoffMs(attemptsAfterIncrement, baseBackoffMs = 15e3, maxBackoffMs = 6e5) {
+  const exponent = Math.max(0, attemptsAfterIncrement - 1);
+  return Math.min(maxBackoffMs, baseBackoffMs * Math.pow(2, Math.min(exponent, 10)));
+}
+async function enqueueAuthorityOutboxInTx(tx, input) {
+  const id = input.id || `outbox_${Date.now()}_${crypto33.randomBytes(6).toString("hex")}`;
+  const maxAttempts = Math.max(1, Math.min(20, input.maxAttempts ?? 8));
+  const res = await tx.query(
+    `INSERT INTO workspace_authority_outbox (
+       id, operation_type, workspace_id, entity_id, actor_uid, target_uid,
+       payload_json, status, attempts, max_attempts, next_retry_at
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, 'pending', 0, $8, NOW())
+     ON CONFLICT (operation_type, workspace_id, entity_id)
+     DO UPDATE SET
+       payload_json = EXCLUDED.payload_json,
+       status = CASE
+         WHEN workspace_authority_outbox.status = 'completed' THEN 'completed'
+         ELSE 'pending'
+       END,
+       next_retry_at = CASE
+         WHEN workspace_authority_outbox.status = 'completed' THEN workspace_authority_outbox.next_retry_at
+         ELSE NOW()
+       END,
+       updated_at = NOW()
+     RETURNING *`,
+    [
+      id,
+      input.operationType,
+      input.workspaceId,
+      input.entityId,
+      input.actorUid,
+      input.targetUid,
+      JSON.stringify(input.payload),
+      maxAttempts
+    ]
+  );
+  return mapOutboxRow(res.rows[0]);
+}
+function createWorkspaceAuthorityOutboxService(executor, options = {}) {
+  const pollIntervalMs = Math.max(500, options.pollIntervalMs ?? 15e3);
+  const leaseDurationMs = Math.max(5e3, options.leaseDurationMs ?? 6e4);
+  const baseBackoffMs = Math.max(50, options.baseBackoffMs ?? 15e3);
+  const maxBackoffMs = Math.max(baseBackoffMs, options.maxBackoffMs ?? 6e5);
+  const defaultMaxAttempts = Math.max(1, options.maxAttempts ?? 8);
+  const workerId = options.workerId || `worker_${process.pid}_${crypto33.randomBytes(4).toString("hex")}`;
+  const nowMs = options.nowMs ?? (() => Date.now());
+  const handlers = { ...options.handlers || {} };
+  let schedulerTimer = null;
+  let cycleRunning = false;
+  async function processSingleOutboxItem(outboxId, overrideHandlers, opts) {
+    const activeHandlers = overrideHandlers ? { ...handlers, ...overrideHandlers } : handlers;
+    const lockResult = await executor.withAdvisoryLock(
+      `authority_outbox:${outboxId}`,
+      async () => {
+        const now = new Date(nowMs());
+        const nowIso2 = now.toISOString();
+        const leaseUntilIso = new Date(nowMs() + leaseDurationMs).toISOString();
+        const claimRes = await executor.query(
+          `UPDATE workspace_authority_outbox
+           SET status = 'processing',
+               lease_owner = $2,
+               lease_expires_at = $3::timestamptz,
+               last_attempt_at = $4::timestamptz,
+               updated_at = NOW()
+           WHERE id = $1
+             AND (
+               (status = 'pending' AND ($5::boolean = TRUE OR next_retry_at <= $4::timestamptz))
+               OR (status = 'processing' AND (lease_expires_at IS NULL OR lease_expires_at < $4::timestamptz))
+             )
+           RETURNING *`,
+          [outboxId, workerId, leaseUntilIso, nowIso2, Boolean(opts?.forceIgnoreNextRetryAt)]
+        );
+        const claimedRow = claimRes.rows[0];
+        if (!claimedRow) {
+          const existingRes = await executor.query(
+            `SELECT * FROM workspace_authority_outbox WHERE id = $1`,
+            [outboxId]
+          );
+          const existing = existingRes.rows[0] ? mapOutboxRow(existingRes.rows[0]) : null;
+          return {
+            acquired: false,
+            outcome: existing?.status === "completed" ? "already_completed" : "busy",
+            record: existing
+          };
+        }
+        const item = mapOutboxRow(claimedRow);
+        let stepResult;
+        try {
+          if (item.operationType === "admin_transfer_sync") {
+            if (!activeHandlers.syncAdminTransfer) {
+              stepResult = {
+                firestoreSynced: false,
+                claimsUpdated: false,
+                tokensRevoked: false,
+                notConfigured: true
+              };
+            } else {
+              stepResult = await activeHandlers.syncAdminTransfer({
+                transferId: item.entityId,
+                workspaceId: item.workspaceId,
+                previousAdminUid: String(item.payload.previousAdminUid || item.actorUid),
+                newAdminUid: String(item.payload.newAdminUid || item.targetUid),
+                actorUid: item.actorUid
+              });
+            }
+          } else {
+            if (!activeHandlers.revokeStaffExternal) {
+              stepResult = {
+                firestoreSynced: false,
+                claimsUpdated: false,
+                tokensRevoked: false,
+                notConfigured: true
+              };
+            } else {
+              stepResult = await activeHandlers.revokeStaffExternal({
+                departureId: item.entityId,
+                workspaceId: item.workspaceId,
+                departingStaffUid: item.targetUid,
+                actorUid: item.actorUid,
+                reason: typeof item.payload.reason === "string" ? item.payload.reason : void 0
+              });
+            }
+          }
+        } catch (err) {
+          const { code, message } = sanitizeOutboxErrorMessage(err);
+          const errDetails = err instanceof ExternalAuthoritySyncError ? err.details : void 0;
+          const firestoreOk2 = Boolean(errDetails?.firestoreSynced ?? item.firestoreSynced);
+          const claimsOk2 = Boolean(errDetails?.claimsUpdated ?? item.claimsUpdated);
+          const tokensOk2 = Boolean(errDetails?.tokensRevoked ?? item.tokensRevoked);
+          const oldClaimsOk = Boolean(errDetails?.oldAdminClaimsUpdated ?? claimsOk2);
+          const newClaimsOk = Boolean(errDetails?.newAdminClaimsUpdated ?? claimsOk2);
+          const oldTokensOk = Boolean(errDetails?.oldAdminTokensRevoked ?? tokensOk2);
+          const newTokensOk = Boolean(errDetails?.newAdminTokensRevoked ?? tokensOk2);
+          const nextAttempts = item.attempts + 1;
+          const exhausted = nextAttempts >= (item.maxAttempts || defaultMaxAttempts);
+          const nextStatus = exhausted ? "failed_permanent" : "pending";
+          const backoffMs = computeBoundedBackoffMs(nextAttempts, baseBackoffMs, maxBackoffMs);
+          const nextRetryIso = new Date(nowMs() + backoffMs).toISOString();
+          const updatedOutboxRes = await executor.query(
+            `UPDATE workspace_authority_outbox
+             SET status = $2,
+                 attempts = $3,
+                 next_retry_at = $4::timestamptz,
+                 lease_owner = NULL,
+                 lease_expires_at = NULL,
+                 firestore_synced = $5,
+                 claims_updated = $6,
+                 tokens_revoked = $7,
+                 last_error_code = $8,
+                 last_error_message = $9,
+                 updated_at = NOW()
+             WHERE id = $1
+             RETURNING *`,
+            [
+              item.id,
+              nextStatus,
+              nextAttempts,
+              nextRetryIso,
+              firestoreOk2,
+              claimsOk2,
+              tokensOk2,
+              code,
+              message
+            ]
+          );
+          if (item.operationType === "admin_transfer_sync") {
+            await executor.query(
+              `UPDATE workspace_admin_transfers
+               SET status = 'failed_recoverable',
+                   firestore_sync_status = 'failed_retryable',
+                   firestore_synced = $2,
+                   old_admin_claims_updated = $3,
+                   new_admin_claims_updated = $4,
+                   old_admin_tokens_revoked = $5,
+                   new_admin_tokens_revoked = $6,
+                   failure_code = $7,
+                   failure_detail = $8,
+                   retry_count = retry_count + 1,
+                   next_retry_at = $9::timestamptz,
+                   last_attempt_at = NOW(),
+                   lease_owner = NULL,
+                   lease_expires_at = NULL,
+                   updated_at = NOW()
+               WHERE id = $1 AND status IN ('pg_transferred', 'firestore_sync_pending', 'failed_recoverable')`,
+              [
+                item.entityId,
+                firestoreOk2,
+                oldClaimsOk,
+                newClaimsOk,
+                oldTokensOk,
+                newTokensOk,
+                code,
+                message,
+                nextRetryIso
+              ]
+            );
+            await recordOwnershipAuditEvent(executor, {
+              workspaceId: item.workspaceId,
+              transferId: item.entityId,
+              actorUid: item.actorUid,
+              previousAdminUid: String(item.payload.previousAdminUid || item.actorUid),
+              newAdminUid: String(item.payload.newAdminUid || item.targetUid),
+              operation: "admin_transfer_firestore_sync_failed",
+              result: "failed",
+              failureCode: code,
+              details: {
+                retryable: !exhausted,
+                attempts: nextAttempts,
+                firestoreOk: firestoreOk2,
+                claimsOk: claimsOk2,
+                tokensOk: tokensOk2
+              }
+            });
+          } else {
+            await executor.query(
+              `UPDATE workspace_staff_departures
+               SET sync_status = 'failed_recoverable',
+                   firestore_revoked = $2,
+                   tokens_revoked = $3,
+                   failure_code = $4,
+                   failure_detail = $5,
+                   updated_at = NOW()
+               WHERE id = $1`,
+              [item.entityId, firestoreOk2, tokensOk2, code, message]
+            );
+            await recordOwnershipAuditEvent(executor, {
+              workspaceId: item.workspaceId,
+              actorUid: item.actorUid,
+              operation: "staff_departure_external_sync_failed",
+              result: "failed",
+              failureCode: code,
+              details: {
+                departingStaffUid: item.targetUid,
+                retryable: !exhausted,
+                attempts: nextAttempts,
+                firestoreOk: firestoreOk2,
+                claimsOk: claimsOk2,
+                tokensOk: tokensOk2
+              }
+            });
+          }
+          return {
+            acquired: true,
+            outcome: exhausted ? "failed_permanent" : "retry_scheduled",
+            record: mapOutboxRow(updatedOutboxRes.rows[0])
+          };
+        }
+        const firestoreOk = Boolean(stepResult.firestoreSynced);
+        const claimsOk = Boolean(stepResult.claimsUpdated);
+        const tokensOk = Boolean(stepResult.tokensRevoked);
+        const completedRes = await executor.query(
+          `UPDATE workspace_authority_outbox
+           SET status = 'completed',
+               attempts = attempts + 1,
+               lease_owner = NULL,
+               lease_expires_at = NULL,
+               firestore_synced = $2,
+               claims_updated = $3,
+               tokens_revoked = $4,
+               last_error_code = NULL,
+               last_error_message = NULL,
+               completed_at = NOW(),
+               updated_at = NOW()
+           WHERE id = $1
+           RETURNING *`,
+          [item.id, firestoreOk, claimsOk, tokensOk]
+        );
+        if (item.operationType === "admin_transfer_sync") {
+          const fsStatus = stepResult.notConfigured ? "not_configured" : "synced";
+          await executor.query(
+            `UPDATE workspace_admin_transfers
+             SET status = 'completed',
+                 firestore_sync_status = $2,
+                 firestore_synced = $3,
+                 old_admin_claims_updated = $4,
+                 new_admin_claims_updated = $5,
+                 old_admin_tokens_revoked = $6,
+                 new_admin_tokens_revoked = $7,
+                 completed_at = NOW(),
+                 failure_code = NULL,
+                 failure_detail = NULL,
+                 next_retry_at = NULL,
+                 last_attempt_at = NOW(),
+                 lease_owner = NULL,
+                 lease_expires_at = NULL,
+                 updated_at = NOW()
+             WHERE id = $1`,
+            [
+              item.entityId,
+              fsStatus,
+              firestoreOk,
+              Boolean(stepResult.oldAdminClaimsUpdated ?? claimsOk),
+              Boolean(stepResult.newAdminClaimsUpdated ?? claimsOk),
+              Boolean(stepResult.oldAdminTokensRevoked ?? tokensOk),
+              Boolean(stepResult.newAdminTokensRevoked ?? tokensOk)
+            ]
+          );
+          await recordOwnershipAuditEvent(executor, {
+            workspaceId: item.workspaceId,
+            transferId: item.entityId,
+            actorUid: item.actorUid,
+            previousAdminUid: String(item.payload.previousAdminUid || item.actorUid),
+            newAdminUid: String(item.payload.newAdminUid || item.targetUid),
+            operation: "admin_transfer_completed",
+            result: "succeeded",
+            details: {
+              firestoreSyncStatus: fsStatus,
+              claimsUpdated: claimsOk,
+              tokensRevoked: tokensOk
+            }
+          });
+        } else {
+          await executor.query(
+            `UPDATE workspace_staff_departures
+             SET sync_status = 'completed',
+                 firestore_revoked = $2,
+                 tokens_revoked = $3,
+                 failure_code = NULL,
+                 failure_detail = NULL,
+                 completed_at = NOW(),
+                 updated_at = NOW()
+             WHERE id = $1`,
+            [item.entityId, firestoreOk, tokensOk]
+          );
+          await recordOwnershipAuditEvent(executor, {
+            workspaceId: item.workspaceId,
+            actorUid: item.actorUid,
+            operation: "staff_departure_external_sync_completed",
+            result: "succeeded",
+            details: {
+              departingStaffUid: item.targetUid,
+              firestoreRevoked: firestoreOk,
+              tokensRevoked: tokensOk
+            }
+          });
+        }
+        activeHandlers.onWorkspaceAuthorityUpdated?.(item.workspaceId);
+        return {
+          acquired: true,
+          outcome: "completed",
+          record: mapOutboxRow(completedRes.rows[0])
+        };
+      }
+    );
+    if (!lockResult.acquired || !lockResult.result) {
+      return {
+        acquired: false,
+        outcome: "busy",
+        record: null
+      };
+    }
+    return lockResult.result;
+  }
+  return {
+    registerHandlers(next) {
+      Object.assign(handlers, next);
+    },
+    processOutboxItem: processSingleOutboxItem,
+    async getOutboxItem(id) {
+      const res = await executor.query(
+        `SELECT * FROM workspace_authority_outbox WHERE id = $1`,
+        [id]
+      );
+      return res.rows[0] ? mapOutboxRow(res.rows[0]) : null;
+    },
+    async getOutboxItemByEntity(operationType, workspaceId, entityId) {
+      const res = await executor.query(
+        `SELECT * FROM workspace_authority_outbox
+         WHERE operation_type = $1 AND workspace_id = $2 AND entity_id = $3`,
+        [operationType, workspaceId, entityId]
+      );
+      return res.rows[0] ? mapOutboxRow(res.rows[0]) : null;
+    },
+    async listDueItems(limit = 25) {
+      const nowIso2 = new Date(nowMs()).toISOString();
+      const res = await executor.query(
+        `SELECT * FROM workspace_authority_outbox
+         WHERE (status = 'pending' AND next_retry_at <= $1::timestamptz)
+            OR (status = 'processing' AND (lease_expires_at IS NULL OR lease_expires_at < $1::timestamptz))
+         ORDER BY next_retry_at ASC, created_at ASC
+         LIMIT $2`,
+        [nowIso2, Math.max(1, Math.min(100, limit))]
+      );
+      return res.rows.map(mapOutboxRow);
+    },
+    async runDueRetriesOnce(limit = 25, overrideHandlers) {
+      if (cycleRunning) return [];
+      cycleRunning = true;
+      try {
+        const due = await this.listDueItems(limit);
+        const results = [];
+        for (const item of due) {
+          const processed = await processSingleOutboxItem(item.id, overrideHandlers);
+          results.push({ id: item.id, outcome: processed.outcome });
+        }
+        return results;
+      } finally {
+        cycleRunning = false;
+      }
+    },
+    startBackgroundScheduler() {
+      if (schedulerTimer) return;
+      schedulerTimer = setInterval(() => {
+        void this.runDueRetriesOnce().catch(() => void 0);
+      }, pollIntervalMs);
+      schedulerTimer.unref?.();
+    },
+    stopBackgroundScheduler() {
+      if (schedulerTimer) {
+        clearInterval(schedulerTimer);
+        schedulerTimer = null;
+      }
+    }
+  };
+}
+
+// src/lib/adminTransferService.ts
+var AdminTransferError = class extends WorkspaceLifecycleError {
+  constructor(status, code, message) {
+    super(status, code, message);
+    this.name = "AdminTransferError";
+  }
+};
+var RECENT_AUTH_MAX_AGE_MS = 15 * 60 * 1e3;
+var CONFIRM_TOKEN_TTL_MS = 15 * 60 * 1e3;
+function hashConfirmToken(token) {
+  return crypto34.createHash("sha256").update(`veylo_admin_tx_v1:${token.trim()}`).digest("hex");
+}
+function timingSafeHexEqual(a, b) {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto34.timingSafeEqual(bufA, bufB);
+}
+function mapTransferRow(row) {
+  return {
+    id: String(row.id),
+    workspaceId: String(row.workspace_id),
+    previousAdminUid: String(row.previous_admin_uid),
+    proposedAdminUid: String(row.proposed_admin_uid),
+    status: String(row.status),
+    idempotencyKey: row.idempotency_key ? String(row.idempotency_key) : null,
+    driveType: String(row.drive_type || "unknown"),
+    driveReadinessStatus: String(row.drive_readiness_status || "pending"),
+    oauthReauthorizationRequired: Boolean(row.oauth_reauthorization_required),
+    firestoreSyncStatus: String(row.firestore_sync_status || "pending"),
+    firestoreSynced: Boolean(row.firestore_synced),
+    oldAdminClaimsUpdated: Boolean(row.old_admin_claims_updated),
+    newAdminClaimsUpdated: Boolean(row.new_admin_claims_updated),
+    oldAdminTokensRevoked: Boolean(row.old_admin_tokens_revoked),
+    newAdminTokensRevoked: Boolean(row.new_admin_tokens_revoked),
+    nextRetryAt: row.next_retry_at ? new Date(String(row.next_retry_at)).toISOString() : null,
+    lastAttemptAt: row.last_attempt_at ? new Date(String(row.last_attempt_at)).toISOString() : null,
+    initiatedByUid: String(row.initiated_by_uid),
+    confirmTokenExpiresAt: row.confirm_token_expires_at ? new Date(String(row.confirm_token_expires_at)).toISOString() : null,
+    confirmedAt: row.confirmed_at ? new Date(String(row.confirmed_at)).toISOString() : null,
+    completedAt: row.completed_at ? new Date(String(row.completed_at)).toISOString() : null,
+    failureCode: row.failure_code ? String(row.failure_code) : null,
+    failureDetail: row.failure_detail ? String(row.failure_detail) : null,
+    retryCount: Number(row.retry_count || 0),
+    createdAt: new Date(String(row.created_at)).toISOString(),
+    updatedAt: new Date(String(row.updated_at)).toISOString()
+  };
+}
+function validateVerifiedAuthTime(verifiedAuthTimeSec, nowMs = Date.now()) {
+  if (verifiedAuthTimeSec === null || verifiedAuthTimeSec === void 0) {
+    return { valid: false, reason: "MISSING_AUTH_TIME" };
+  }
+  if (typeof verifiedAuthTimeSec !== "number" || !Number.isFinite(verifiedAuthTimeSec) || verifiedAuthTimeSec <= 0) {
+    return { valid: false, reason: "INVALID_AUTH_TIME" };
+  }
+  const authMs = verifiedAuthTimeSec * 1e3;
+  if (authMs > nowMs + 6e4) {
+    return { valid: false, reason: "FUTURE_AUTH_TIME" };
+  }
+  if (nowMs - authMs > RECENT_AUTH_MAX_AGE_MS) {
+    return { valid: false, reason: "STALE_AUTH_TIME" };
+  }
+  return { valid: true };
+}
+async function defaultDriveReadinessInspector(executor, params) {
+  let conn;
+  try {
+    const connRes = await executor.query(
+      `SELECT connection_status, google_account_id, root_folder_id,
+              workspace_root_folder_id, members_folder_id,
+              connected_by_user_id, verified_at, last_error
+       FROM workspace_drive_connections
+       WHERE workspace_id = $1`,
+      [params.workspaceId]
+    );
+    conn = connRes.rows[0];
+  } catch (err) {
+    const errCode = err && typeof err === "object" && "code" in err ? String(err.code || "") : "DB_ERROR";
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    console.error("[admin-transfer] Drive readiness DB query failed:", {
+      workspaceId: params.workspaceId,
+      code: errCode,
+      message: rawMsg.replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]").slice(0, 200)
+    });
+    throw new AdminTransferError(
+      503,
+      "DRIVE_READINESS_DB_ERROR",
+      "Unable to verify Google Drive connection readiness from PostgreSQL right now. Please retry."
+    );
+  }
+  const status = conn ? String(conn.connection_status || "").trim().toLowerCase() : "";
+  if (!conn || !status || status === "disconnected") {
+    return {
+      driveType: "disconnected",
+      readinessStatus: "ready",
+      oauthReauthorizationRequired: false,
+      warnings: ["No Google Drive is currently connected. The new Admin can connect Google Drive after transfer."],
+      canProceedWithRoleTransfer: true
+    };
+  }
+  const hasRootFolder = Boolean(
+    conn.root_folder_id && String(conn.root_folder_id).trim() || conn.workspace_root_folder_id && String(conn.workspace_root_folder_id).trim()
+  );
+  const warnings = [
+    "Migration 004 connection metadata does not distinguish Google Shared Drives from My Drive. Confirm Drive type via Google OAuth before removing the previous Admin's Drive access."
+  ];
+  if (status !== "connected" && status !== "ready") {
+    warnings.push(
+      `Current Google Drive connection status is "${status}". Reconnect and verify Drive health after transfer.`
+    );
+  }
+  if (!hasRootFolder) {
+    warnings.push("No canonical workspace root folder ID is currently recorded in PostgreSQL.");
+  }
+  return {
+    driveType: hasRootFolder ? "my_drive" : "unknown",
+    readinessStatus: hasRootFolder ? "requires_manual_sharing" : "requires_oauth",
+    oauthReauthorizationRequired: true,
+    warnings,
+    canProceedWithRoleTransfer: true
+  };
+}
+function normalizeSyncAdapterOutcome(raw) {
+  if (!raw) {
+    return {
+      firestoreSynced: true,
+      claimsUpdated: true,
+      tokensRevoked: true,
+      oldAdminClaimsUpdated: true,
+      newAdminClaimsUpdated: true,
+      oldAdminTokensRevoked: true,
+      newAdminTokensRevoked: true
+    };
+  }
+  const firestoreSynced = raw.firestoreSynced ?? true;
+  const oldClaims = raw.oldAdminClaimsUpdated ?? raw.claimsUpdated ?? true;
+  const newClaims = raw.newAdminClaimsUpdated ?? raw.claimsUpdated ?? true;
+  const oldTokens = raw.oldAdminTokensRevoked ?? raw.tokensRevoked ?? true;
+  const newTokens = raw.newAdminTokensRevoked ?? raw.tokensRevoked ?? true;
+  const claimsUpdated = oldClaims && newClaims;
+  const tokensRevoked = oldTokens && newTokens;
+  if (!raw.notConfigured && (!firestoreSynced || !claimsUpdated || !tokensRevoked)) {
+    throw new ExternalAuthoritySyncError(
+      !firestoreSynced ? "FIRESTORE_SYNC_INCOMPLETE" : !claimsUpdated ? "FIREBASE_CLAIMS_UPDATE_FAILED" : "FIREBASE_TOKEN_REVOCATION_FAILED",
+      "External Firestore/Firebase authority synchronization did not complete all required steps.",
+      {
+        firestoreSynced,
+        oldAdminClaimsUpdated: oldClaims,
+        newAdminClaimsUpdated: newClaims,
+        oldAdminTokensRevoked: oldTokens,
+        newAdminTokensRevoked: newTokens,
+        claimsUpdated,
+        tokensRevoked,
+        failedStep: !firestoreSynced ? "firestore_sync" : !claimsUpdated ? "custom_claims" : "revoke_refresh_tokens"
+      }
+    );
+  }
+  return {
+    firestoreSynced,
+    claimsUpdated,
+    tokensRevoked,
+    oldAdminClaimsUpdated: oldClaims,
+    newAdminClaimsUpdated: newClaims,
+    oldAdminTokensRevoked: oldTokens,
+    newAdminTokensRevoked: newTokens,
+    ...raw.notConfigured ? { notConfigured: true } : {}
+  };
+}
+function createAdminTransferService(executor, deps) {
+  const lifecycle = createWorkspaceLifecycleService(executor);
+  const outbox = deps?.outboxService ?? createWorkspaceAuthorityOutboxService(executor);
+  async function runFirestoreSyncStep(params) {
+    if (params.syncFirestoreFn) {
+      const adapterFn = params.syncFirestoreFn;
+      await outbox.processOutboxItem(
+        params.outboxId,
+        {
+          syncAdminTransfer: async ({ transferId, workspaceId, previousAdminUid, newAdminUid }) => {
+            const res = await adapterFn({
+              transferId,
+              workspaceId,
+              previousAdminUid,
+              newAdminUid
+            });
+            return normalizeSyncAdapterOutcome(res);
+          }
+        },
+        { forceIgnoreNextRetryAt: true }
+      );
+    } else if (params.useRegisteredOutboxHandler) {
+      await outbox.processOutboxItem(params.outboxId, void 0, {
+        forceIgnoreNextRetryAt: true
+      });
+    } else {
+      await outbox.processOutboxItem(
+        params.outboxId,
+        {
+          syncAdminTransfer: async () => ({
+            firestoreSynced: false,
+            claimsUpdated: false,
+            tokensRevoked: false,
+            notConfigured: true
+          })
+        },
+        { forceIgnoreNextRetryAt: true }
+      );
+    }
+    const latestRes = await executor.query(
+      `SELECT * FROM workspace_admin_transfers WHERE id = $1 AND workspace_id = $2`,
+      [params.transferId, params.workspaceId]
+    );
+    return mapTransferRow(latestRes.rows[0]);
+  }
+  return {
+    /**
+     * Authoritative dual-state check used by API middleware to fail closed whenever a confirmed
+     * admin transfer has not finished synchronizing Firestore/Firebase claims.
+     */
+    async getWorkspaceTransferAuthorityState(workspaceId) {
+      const res = await executor.query(
+        `SELECT * FROM workspace_admin_transfers
+         WHERE workspace_id = $1
+           AND status IN ('pg_transferred', 'firestore_sync_pending', 'failed_recoverable')
+         ORDER BY created_at DESC
+         LIMIT 1`,
+        [workspaceId]
+      );
+      if (!res.rows[0]) {
+        return { hasPendingSyncTransfer: false, pendingTransfer: null };
+      }
+      return {
+        hasPendingSyncTransfer: true,
+        pendingTransfer: mapTransferRow(res.rows[0])
+      };
+    },
+    async checkReadiness(input) {
+      const { workspaceId, callerUid, proposedAdminUid } = input;
+      await lifecycle.assertActiveMember(workspaceId, callerUid, { requireAdmin: true });
+      const blockers = [];
+      if (!proposedAdminUid || proposedAdminUid === callerUid) {
+        blockers.push("Select a different active Company Staff member as the new Company Admin.");
+      }
+      const targetMem = proposedAdminUid ? await lifecycle.getMembership(workspaceId, proposedAdminUid) : null;
+      if (!targetMem || targetMem.status !== "active" || targetMem.role !== "company_staff") {
+        blockers.push("The target user must be an active Company Staff member of this exact workspace.");
+      }
+      const targetAccount = proposedAdminUid ? await lifecycle.getAccount(proposedAdminUid) : null;
+      if (targetAccount && !targetAccount.emailVerified) {
+        blockers.push("The target Staff member must verify their email address before becoming Company Admin.");
+      }
+      const activeTxRes = await executor.query(
+        `SELECT id FROM workspace_admin_transfers
+         WHERE workspace_id = $1
+           AND status IN ('initiated', 'drive_readiness_checked', 'pg_transferred', 'firestore_sync_pending', 'failed_recoverable')
+         LIMIT 1`,
+        [workspaceId]
+      );
+      const activeTransferId = activeTxRes.rows[0]?.id ?? null;
+      if (activeTransferId) {
+        blockers.push("Another Company Admin transfer is currently active for this workspace.");
+      }
+      const inspector = input.driveInspector ?? ((params) => defaultDriveReadinessInspector(executor, params));
+      const drive = await inspector({ workspaceId, currentAdminUid: callerUid, proposedAdminUid });
+      if (!drive.canProceedWithRoleTransfer) {
+        blockers.push("Google Drive readiness checks must pass before transferring Company Admin ownership.");
+      }
+      return {
+        workspaceId,
+        callerUid,
+        proposedAdminUid,
+        proposedAdminEmail: targetMem?.email ?? "",
+        proposedAdminName: targetMem?.displayName ?? "",
+        eligible: blockers.length === 0,
+        blockers,
+        drive,
+        activeTransferId
+      };
+    },
+    async initiateTransfer(input) {
+      const { workspaceId, callerUid, proposedAdminUid } = input;
+      await lifecycle.assertActiveMember(workspaceId, callerUid, { requireAdmin: true });
+      const authCheck = validateVerifiedAuthTime(input.verifiedAuthTimeSec, input.nowMs);
+      if (!authCheck.valid) {
+        await recordOwnershipAuditEvent(executor, {
+          workspaceId,
+          actorUid: callerUid,
+          previousAdminUid: callerUid,
+          newAdminUid: proposedAdminUid,
+          operation: "admin_transfer_initiate_blocked",
+          result: "blocked",
+          failureCode: "STEP_UP_AUTH_REQUIRED",
+          details: { reason: authCheck.reason || "INVALID_AUTH_TIME" }
+        });
+        throw new AdminTransferError(
+          403,
+          "STEP_UP_AUTH_REQUIRED",
+          "Please re-authenticate within the last 15 minutes before transferring Company Admin ownership."
+        );
+      }
+      const idempotencyKey = input.idempotencyKey ? String(input.idempotencyKey).trim().slice(0, 120) : null;
+      if (idempotencyKey) {
+        const existingIdem = await executor.query(
+          `SELECT * FROM workspace_admin_transfers
+           WHERE workspace_id = $1 AND idempotency_key = $2`,
+          [workspaceId, idempotencyKey]
+        );
+        if (existingIdem.rows[0]) {
+          const readiness2 = await this.checkReadiness({
+            workspaceId,
+            callerUid,
+            proposedAdminUid,
+            driveInspector: input.driveInspector
+          });
+          return { transfer: mapTransferRow(existingIdem.rows[0]), confirmToken: "", readiness: readiness2 };
+        }
+      }
+      const readiness = await this.checkReadiness({
+        workspaceId,
+        callerUid,
+        proposedAdminUid,
+        driveInspector: input.driveInspector
+      });
+      if (!readiness.eligible) {
+        throw new AdminTransferError(
+          409,
+          "TRANSFER_NOT_READY",
+          readiness.blockers[0] || "Transfer readiness checks failed."
+        );
+      }
+      const transferId = `tx_${Date.now()}_${crypto34.randomBytes(6).toString("hex")}`;
+      const confirmToken = crypto34.randomBytes(24).toString("base64url");
+      const tokenHash = hashConfirmToken(confirmToken);
+      const tokenExpiresAt = new Date(Date.now() + CONFIRM_TOKEN_TTL_MS).toISOString();
+      const inserted = await executor.query(
+        `INSERT INTO workspace_admin_transfers (
+           id, workspace_id, previous_admin_uid, proposed_admin_uid, status,
+           confirm_token_hash, confirm_token_expires_at, idempotency_key,
+           drive_type, drive_readiness_status, oauth_reauthorization_required,
+           firestore_sync_status, initiated_by_uid
+         ) VALUES (
+           $1, $2, $3, $4, 'drive_readiness_checked',
+           $5, $6::timestamptz, $7,
+           $8, $9, $10,
+           'pending', $3
+         )
+         RETURNING *`,
+        [
+          transferId,
+          workspaceId,
+          callerUid,
+          proposedAdminUid,
+          tokenHash,
+          tokenExpiresAt,
+          idempotencyKey,
+          readiness.drive.driveType,
+          readiness.drive.readinessStatus,
+          readiness.drive.oauthReauthorizationRequired
+        ]
+      );
+      await recordOwnershipAuditEvent(executor, {
+        workspaceId,
+        transferId,
+        actorUid: callerUid,
+        previousAdminUid: callerUid,
+        newAdminUid: proposedAdminUid,
+        operation: "admin_transfer_initiated",
+        result: "pending",
+        details: {
+          driveType: readiness.drive.driveType,
+          driveReadinessStatus: readiness.drive.readinessStatus,
+          oauthReauthorizationRequired: readiness.drive.oauthReauthorizationRequired
+        }
+      });
+      return {
+        transfer: mapTransferRow(inserted.rows[0]),
+        confirmToken,
+        readiness
+      };
+    },
+    async confirmTransfer(input) {
+      const { workspaceId, callerUid, transferId, confirmToken } = input;
+      if (!confirmToken || !confirmToken.trim()) {
+        throw new AdminTransferError(400, "CONFIRM_TOKEN_REQUIRED", "Confirmation token is required.");
+      }
+      const lockOutcome = await runAdvisoryLockTransaction(
+        executor,
+        `ws_admin_transfer:${workspaceId}`,
+        async (tx) => {
+          const txRes = await tx.query(
+            `SELECT * FROM workspace_admin_transfers WHERE id = $1 AND workspace_id = $2`,
+            [transferId, workspaceId]
+          );
+          const row = txRes.rows[0];
+          if (!row) {
+            throw new AdminTransferError(404, "TRANSFER_NOT_FOUND", "Ownership transfer request not found.");
+          }
+          const previousAdminUid = String(row.previous_admin_uid);
+          const proposedAdminUid = String(row.proposed_admin_uid);
+          if (callerUid !== previousAdminUid) {
+            throw new AdminTransferError(
+              403,
+              "TRANSFER_CALLER_MISMATCH",
+              "Forbidden: only the initiating Company Admin may confirm this transfer."
+            );
+          }
+          if (row.confirm_token_used_at) {
+            throw new AdminTransferError(409, "TOKEN_ALREADY_USED", "This confirmation token has already been used.");
+          }
+          const status = String(row.status);
+          if (status !== "initiated" && status !== "drive_readiness_checked") {
+            throw new AdminTransferError(
+              409,
+              "TRANSFER_INVALID_STATE",
+              `Transfer cannot be confirmed in state "${status}".`
+            );
+          }
+          const expiresMs = row.confirm_token_expires_at ? new Date(String(row.confirm_token_expires_at)).getTime() : 0;
+          if (!expiresMs || expiresMs <= Date.now()) {
+            await tx.query(
+              `UPDATE workspace_admin_transfers SET status = 'expired', updated_at = NOW() WHERE id = $1`,
+              [transferId]
+            );
+            throw new AdminTransferError(410, "TOKEN_EXPIRED", "Confirmation token has expired. Initiate a new transfer.");
+          }
+          const expectedHash = String(row.confirm_token_hash || "");
+          const providedHash = hashConfirmToken(confirmToken);
+          if (!expectedHash || !timingSafeHexEqual(expectedHash, providedHash)) {
+            await recordOwnershipAuditEvent(tx, {
+              workspaceId,
+              transferId,
+              actorUid: callerUid,
+              previousAdminUid,
+              newAdminUid: proposedAdminUid,
+              operation: "admin_transfer_confirm_blocked",
+              result: "blocked",
+              failureCode: "INVALID_CONFIRM_TOKEN"
+            });
+            throw new AdminTransferError(403, "INVALID_CONFIRM_TOKEN", "Invalid confirmation token.");
+          }
+          const oldAdminMem = await tx.query(
+            `SELECT role, status FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2`,
+            [workspaceId, previousAdminUid]
+          );
+          if (!oldAdminMem.rows[0] || String(oldAdminMem.rows[0].role) !== "company_admin" || String(oldAdminMem.rows[0].status) !== "active") {
+            throw new AdminTransferError(
+              403,
+              "COMPANY_ADMIN_REQUIRED",
+              "Caller is no longer the active Company Admin for this workspace."
+            );
+          }
+          const newAdminMem = await tx.query(
+            `SELECT role, status FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2`,
+            [workspaceId, proposedAdminUid]
+          );
+          if (!newAdminMem.rows[0] || String(newAdminMem.rows[0].role) !== "company_staff" || String(newAdminMem.rows[0].status) !== "active") {
+            throw new AdminTransferError(
+              409,
+              "TARGET_NOT_ACTIVE_STAFF",
+              "The target user is no longer an active Company Staff member of this workspace."
+            );
+          }
+          await tx.query(
+            `UPDATE workspace_memberships
+             SET role = 'company_staff', updated_at = NOW()
+             WHERE workspace_id = $1 AND user_id = $2`,
+            [workspaceId, previousAdminUid]
+          );
+          await tx.query(
+            `UPDATE workspace_memberships
+             SET role = 'company_admin', updated_at = NOW()
+             WHERE workspace_id = $1 AND user_id = $2`,
+            [workspaceId, proposedAdminUid]
+          );
+          await tx.query(
+            `UPDATE workspace_records
+             SET company_admin_uid = $2, updated_at = NOW()
+             WHERE workspace_id = $1`,
+            [workspaceId, proposedAdminUid]
+          );
+          await tx.query(
+            `UPDATE workspace_accounts
+             SET account_type = 'company_admin', updated_at = NOW()
+             WHERE uid = $1`,
+            [proposedAdminUid]
+          );
+          const otherAdminCount = await tx.query(
+            `SELECT COUNT(*)::text AS c FROM workspace_memberships
+             WHERE user_id = $1 AND role = 'company_admin' AND status = 'active'`,
+            [previousAdminUid]
+          );
+          if (Number(otherAdminCount.rows[0]?.c || 0) === 0) {
+            await tx.query(
+              `UPDATE workspace_accounts
+               SET account_type = 'company_member', updated_at = NOW()
+               WHERE uid = $1`,
+              [previousAdminUid]
+            );
+          }
+          await tx.query(
+            `UPDATE workspace_admin_transfers
+             SET status = 'firestore_sync_pending',
+                 confirm_token_used_at = NOW(),
+                 confirmed_at = NOW(),
+                 updated_at = NOW()
+             WHERE id = $1`,
+            [transferId]
+          );
+          const outboxItem = await enqueueAuthorityOutboxInTx(tx, {
+            operationType: "admin_transfer_sync",
+            workspaceId,
+            entityId: transferId,
+            actorUid: callerUid,
+            targetUid: proposedAdminUid,
+            payload: {
+              transferId,
+              workspaceId,
+              previousAdminUid,
+              newAdminUid: proposedAdminUid
+            }
+          });
+          await recordOwnershipAuditEvent(tx, {
+            workspaceId,
+            transferId,
+            actorUid: callerUid,
+            previousAdminUid,
+            newAdminUid: proposedAdminUid,
+            operation: "admin_transfer_pg_committed",
+            result: "succeeded"
+          });
+          return { previousAdminUid, proposedAdminUid, outboxId: outboxItem.id };
+        }
+      );
+      if (!lockOutcome.acquired || !lockOutcome.result) {
+        throw new AdminTransferError(
+          409,
+          "TRANSFER_BUSY",
+          "Another ownership transfer operation is currently in progress. Please retry."
+        );
+      }
+      return runFirestoreSyncStep({
+        transferId,
+        workspaceId,
+        previousAdminUid: lockOutcome.result.previousAdminUid,
+        newAdminUid: lockOutcome.result.proposedAdminUid,
+        outboxId: lockOutcome.result.outboxId,
+        syncFirestoreFn: input.syncFirestoreFn,
+        useRegisteredOutboxHandler: input.useRegisteredOutboxHandler ?? Boolean(deps?.outboxService)
+      });
+    },
+    async retryFirestoreSync(input) {
+      const txRes = await executor.query(
+        `SELECT * FROM workspace_admin_transfers WHERE id = $1 AND workspace_id = $2`,
+        [input.transferId, input.workspaceId]
+      );
+      const row = txRes.rows[0];
+      if (!row) {
+        throw new AdminTransferError(404, "TRANSFER_NOT_FOUND", "Transfer record not found.");
+      }
+      const previousAdminUid = String(row.previous_admin_uid);
+      const newAdminUid = String(row.proposed_admin_uid);
+      if (input.callerUid !== newAdminUid && input.callerUid !== previousAdminUid) {
+        throw new AdminTransferError(403, "FORBIDDEN", "Only transfer participants may retry Firestore sync.");
+      }
+      const status = String(row.status);
+      if (status !== "failed_recoverable" && status !== "firestore_sync_pending" && status !== "pg_transferred") {
+        return mapTransferRow(row);
+      }
+      let outboxItem = await outbox.getOutboxItemByEntity(
+        "admin_transfer_sync",
+        input.workspaceId,
+        input.transferId
+      );
+      if (!outboxItem) {
+        outboxItem = await enqueueAuthorityOutboxInTx(executor, {
+          operationType: "admin_transfer_sync",
+          workspaceId: input.workspaceId,
+          entityId: input.transferId,
+          actorUid: previousAdminUid,
+          targetUid: newAdminUid,
+          payload: {
+            transferId: input.transferId,
+            workspaceId: input.workspaceId,
+            previousAdminUid,
+            newAdminUid
+          }
+        });
+      }
+      return runFirestoreSyncStep({
+        transferId: input.transferId,
+        workspaceId: input.workspaceId,
+        previousAdminUid,
+        newAdminUid,
+        outboxId: outboxItem.id,
+        syncFirestoreFn: input.syncFirestoreFn,
+        useRegisteredOutboxHandler: input.useRegisteredOutboxHandler ?? (Boolean(deps?.outboxService) && !input.syncFirestoreFn)
+      });
+    },
+    async cancelTransfer(input) {
+      await lifecycle.assertActiveMember(input.workspaceId, input.callerUid, { requireAdmin: true });
+      const updated = await executor.query(
+        `UPDATE workspace_admin_transfers
+         SET status = 'cancelled',
+             confirm_token_expires_at = NULL,
+             updated_at = NOW()
+         WHERE id = $1
+           AND workspace_id = $2
+           AND status IN ('initiated', 'drive_readiness_checked')
+         RETURNING *`,
+        [input.transferId, input.workspaceId]
+      );
+      if (!updated.rows[0]) {
+        throw new AdminTransferError(409, "CANNOT_CANCEL_TRANSFER", "Transfer cannot be cancelled in its current state.");
+      }
+      await recordOwnershipAuditEvent(executor, {
+        workspaceId: input.workspaceId,
+        transferId: input.transferId,
+        actorUid: input.callerUid,
+        operation: "admin_transfer_cancelled",
+        result: "succeeded"
+      });
+      return mapTransferRow(updated.rows[0]);
+    },
+    async getTransferStatus(input) {
+      const txRes = await executor.query(
+        `SELECT * FROM workspace_admin_transfers WHERE id = $1 AND workspace_id = $2`,
+        [input.transferId, input.workspaceId]
+      );
+      const row = txRes.rows[0];
+      if (!row) {
+        throw new AdminTransferError(404, "TRANSFER_NOT_FOUND", "Transfer record not found.");
+      }
+      const prev = String(row.previous_admin_uid);
+      const next = String(row.proposed_admin_uid);
+      if (input.callerUid !== prev && input.callerUid !== next) {
+        await lifecycle.assertActiveMember(input.workspaceId, input.callerUid, { requireAdmin: true });
+      }
+      return mapTransferRow(row);
+    }
+  };
+}
+
+// src/lib/driveHandoverService.ts
+import crypto35 from "node:crypto";
+var DriveHandoverError = class extends WorkspaceLifecycleError {
+  constructor(status, code, message, retryable = false) {
+    super(status, code, message);
+    this.name = "DriveHandoverError";
+    this.retryable = retryable;
+  }
+};
+function classifyDriveHandoverHttpError(status) {
+  if (status === 401) return { code: "DRIVE_AUTH_EXPIRED", retryable: false };
+  if (status === 403) return { code: "DRIVE_PERMISSION_DENIED", retryable: false };
+  if (status === 404) return { code: "DRIVE_SOURCE_NOT_FOUND", retryable: false };
+  if (status === 429) return { code: "DRIVE_RATE_LIMITED", retryable: true };
+  if (status >= 500) return { code: "DRIVE_UPSTREAM_ERROR", retryable: true };
+  return { code: "DRIVE_HANDOVER_FAILED", retryable: false };
+}
+function parseJsonStringArray(raw) {
+  if (Array.isArray(raw)) {
+    return raw.map((v) => String(v || "").trim()).filter(Boolean);
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.map((v) => String(v || "").trim()).filter(Boolean);
+      }
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+function parseJsonObject(raw) {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    return raw;
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed;
+      }
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+function mapMigrationRow(row) {
+  return {
+    id: String(row.id),
+    workspaceId: String(row.workspace_id),
+    handoverKind: String(row.handover_kind),
+    sourceOwnerUid: String(row.source_owner_uid),
+    destinationOwnerUid: String(row.destination_owner_uid),
+    driveType: String(row.drive_type),
+    status: String(row.status),
+    sourceRootFolderId: row.source_root_folder_id ? String(row.source_root_folder_id) : null,
+    destinationRootFolderId: row.destination_root_folder_id ? String(row.destination_root_folder_id) : null,
+    sharedDriveId: row.shared_drive_id ? String(row.shared_drive_id) : null,
+    sourceGoogleAccount: row.source_google_account ? String(row.source_google_account) : null,
+    destinationGoogleAccount: row.destination_google_account ? String(row.destination_google_account) : null,
+    sourceTokenRef: row.source_token_ref ? String(row.source_token_ref) : null,
+    destinationTokenRef: row.destination_token_ref ? String(row.destination_token_ref) : null,
+    sourceAuthorizedAt: row.source_authorized_at ? new Date(String(row.source_authorized_at)).toISOString() : null,
+    destinationAuthorizedAt: row.destination_authorized_at ? new Date(String(row.destination_authorized_at)).toISOString() : null,
+    estimatedSizeBytes: Number(row.estimated_size_bytes || 0),
+    totalDiscoveredFolders: Number(row.total_discovered_folders || 0),
+    totalDiscoveredFiles: Number(row.total_discovered_files || 0),
+    ownershipTransfersRequested: Number(row.ownership_transfers_requested || 0),
+    ownershipTransfersAccepted: Number(row.ownership_transfers_accepted || 0),
+    filesCopied: Number(row.files_copied || 0),
+    filesVerified: Number(row.files_verified || 0),
+    filesSkipped: Number(row.files_skipped || 0),
+    filesFailed: Number(row.files_failed || 0),
+    inventoryWatermarkSeq: Number(row.inventory_watermark_seq || 0),
+    checkpointCursor: row.checkpoint_cursor ? String(row.checkpoint_cursor) : null,
+    pendingFolderQueue: parseJsonStringArray(row.pending_folder_queue_json),
+    lastErrorCode: row.last_error_code ? String(row.last_error_code) : null,
+    lastErrorMessage: row.last_error_message ? String(row.last_error_message) : null,
+    idempotencyKey: row.idempotency_key ? String(row.idempotency_key) : null,
+    startedByUid: String(row.started_by_uid),
+    activatedAt: row.activated_at ? new Date(String(row.activated_at)).toISOString() : null,
+    completedAt: row.completed_at ? new Date(String(row.completed_at)).toISOString() : null,
+    createdAt: new Date(String(row.created_at)).toISOString(),
+    updatedAt: new Date(String(row.updated_at)).toISOString()
+  };
+}
+function mapItemRow(row) {
+  return {
+    migrationId: String(row.migration_id),
+    sourceDriveId: String(row.source_drive_id),
+    destinationDriveId: row.destination_drive_id ? String(row.destination_drive_id) : null,
+    sourceParentId: row.source_parent_id ? String(row.source_parent_id) : null,
+    destinationParentId: row.destination_parent_id ? String(row.destination_parent_id) : null,
+    sourceName: row.source_name ? String(row.source_name) : String(row.source_drive_id),
+    itemKind: String(row.item_kind),
+    mimeType: String(row.mime_type || "application/octet-stream"),
+    sizeBytes: Number(row.size_bytes || 0),
+    sourceSha256: row.source_sha256 ? String(row.source_sha256) : null,
+    destinationSha256: row.destination_sha256 ? String(row.destination_sha256) : null,
+    md5Checksum: row.md5_checksum ? String(row.md5_checksum) : null,
+    isShortcut: Boolean(row.is_shortcut),
+    shortcutTargetId: row.shortcut_target_id ? String(row.shortcut_target_id) : null,
+    ownedByMe: Boolean(row.owned_by_me),
+    canCopy: row.can_copy === void 0 || row.can_copy === null ? true : Boolean(row.can_copy),
+    driveOwnerEmail: row.drive_owner_email ? String(row.drive_owner_email) : null,
+    resumableSessionUri: row.resumable_session_uri ? String(row.resumable_session_uri) : null,
+    bytesTransferred: Number(row.bytes_transferred || 0),
+    transferStrategy: String(row.transfer_strategy),
+    status: String(row.status),
+    skipReason: row.skip_reason ? String(row.skip_reason) : null,
+    errorCode: row.error_code ? String(row.error_code) : null,
+    errorMessage: row.error_message ? String(row.error_message) : null,
+    attempts: Number(row.attempts || 0),
+    verificationDetails: parseJsonObject(row.verification_details_json),
+    verifiedAt: row.verified_at ? new Date(String(row.verified_at)).toISOString() : null
+  };
+}
+async function runBoundedConcurrency(items, concurrency, worker) {
+  const limit = Math.max(1, Math.min(8, Math.floor(concurrency)));
+  let idx = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (idx < items.length) {
+      const current = items[idx++];
+      await worker(current);
+    }
+  });
+  await Promise.all(runners);
+}
+function sortFoldersTopologically(folders) {
+  const folderById = /* @__PURE__ */ new Map();
+  for (const f of folders) folderById.set(f.sourceDriveId, f);
+  const depthMemo = /* @__PURE__ */ new Map();
+  const visiting = /* @__PURE__ */ new Set();
+  const computeDepth = (id) => {
+    if (depthMemo.has(id)) return depthMemo.get(id);
+    if (visiting.has(id)) return 0;
+    visiting.add(id);
+    const node = folderById.get(id);
+    const depth = node && node.sourceParentId && folderById.has(node.sourceParentId) ? 1 + computeDepth(node.sourceParentId) : 0;
+    visiting.delete(id);
+    depthMemo.set(id, depth);
+    return depth;
+  };
+  return [...folders].sort((a, b) => {
+    const da = computeDepth(a.sourceDriveId);
+    const db2 = computeDepth(b.sourceDriveId);
+    if (da !== db2) return da - db2;
+    return a.sourceDriveId.localeCompare(b.sourceDriveId);
+  });
+}
+async function cutoverStage2DriveReferencesInTx(tx, params) {
+  const { workspaceId, migration, idMap, destinationRootFolderId, promotedTokenRef } = params;
+  const remap = (oldId) => {
+    if (!oldId) return oldId ?? null;
+    return idMap[oldId] ?? oldId;
+  };
+  let tablesUpdated = 0;
+  const connRes = await tx.query(
+    `SELECT * FROM workspace_drive_connections WHERE workspace_id = $1 FOR UPDATE`,
+    [workspaceId]
+  );
+  if (connRes.rows[0]) {
+    const c = connRes.rows[0];
+    const nextRoot = destinationRootFolderId ?? remap(c.root_folder_id ? String(c.root_folder_id) : null);
+    const nextWsRoot = remap(c.workspace_root_folder_id ? String(c.workspace_root_folder_id) : null) ?? nextRoot;
+    const nextMembersRoot = remap(
+      c.members_folder_id ? String(c.members_folder_id) : null
+    );
+    await tx.query(
+      `UPDATE workspace_drive_connections
+       SET root_folder_id = $2,
+           workspace_root_folder_id = $3,
+           members_folder_id = $4,
+           google_account_id = COALESCE($5, google_account_id),
+           encrypted_refresh_token_reference = COALESCE($6, encrypted_refresh_token_reference),
+           connected_by_user_id = $7,
+           connection_status = 'connected',
+           last_error = NULL,
+           verified_at = NOW(),
+           updated_at = NOW()
+       WHERE workspace_id = $1`,
+      [
+        workspaceId,
+        nextRoot,
+        nextWsRoot,
+        nextMembersRoot,
+        migration.destinationGoogleAccount ?? null,
+        promotedTokenRef ?? migration.destinationTokenRef ?? null,
+        migration.destinationOwnerUid
+      ]
+    );
+    tablesUpdated += 1;
+  }
+  const memberRes = await tx.query(
+    `SELECT * FROM workspace_member_drive_folders WHERE workspace_id = $1`,
+    [workspaceId]
+  );
+  for (const m of memberRes.rows) {
+    const nextMemberRoot = remap(m.member_root_folder_id ? String(m.member_root_folder_id) : null);
+    const nextCrm = remap(m.crm_folder_id ? String(m.crm_folder_id) : null);
+    const nextOther = remap(
+      m.other_collections_folder_id ? String(m.other_collections_folder_id) : null
+    );
+    const nextImports = remap(m.imports_folder_id ? String(m.imports_folder_id) : null);
+    const nextAttachments = remap(m.attachments_folder_id ? String(m.attachments_folder_id) : null);
+    const nextExports = remap(m.exports_folder_id ? String(m.exports_folder_id) : null);
+    const nextDocs = remap(m.documents_folder_id ? String(m.documents_folder_id) : null);
+    const changed = nextMemberRoot !== (m.member_root_folder_id ?? null) || nextCrm !== (m.crm_folder_id ?? null) || nextOther !== (m.other_collections_folder_id ?? null) || nextImports !== (m.imports_folder_id ?? null) || nextAttachments !== (m.attachments_folder_id ?? null) || nextExports !== (m.exports_folder_id ?? null) || nextDocs !== (m.documents_folder_id ?? null);
+    if (changed) {
+      await tx.query(
+        `UPDATE workspace_member_drive_folders
+         SET member_root_folder_id = $3,
+             crm_folder_id = $4,
+             other_collections_folder_id = $5,
+             imports_folder_id = $6,
+             attachments_folder_id = $7,
+             exports_folder_id = $8,
+             documents_folder_id = $9,
+             verified_at = NOW(),
+             updated_at = NOW()
+         WHERE workspace_id = $1 AND user_id = $2`,
+        [
+          workspaceId,
+          String(m.user_id),
+          nextMemberRoot,
+          nextCrm,
+          nextOther,
+          nextImports,
+          nextAttachments,
+          nextExports,
+          nextDocs
+        ]
+      );
+      tablesUpdated += 1;
+    }
+  }
+  const sharedRes = await tx.query(
+    `SELECT * FROM workspace_shared_drive_folders WHERE workspace_id = $1`,
+    [workspaceId]
+  );
+  if (sharedRes.rows[0]) {
+    const s = sharedRes.rows[0];
+    const nextSharedRoot = remap(s.shared_root_folder_id ? String(s.shared_root_folder_id) : null);
+    const nextSharedFiles = remap(s.shared_files_folder_id ? String(s.shared_files_folder_id) : null);
+    const nextSharedDocs = remap(
+      s.shared_documents_folder_id ? String(s.shared_documents_folder_id) : null
+    );
+    if (nextSharedRoot !== (s.shared_root_folder_id ?? null) || nextSharedFiles !== (s.shared_files_folder_id ?? null) || nextSharedDocs !== (s.shared_documents_folder_id ?? null)) {
+      await tx.query(
+        `UPDATE workspace_shared_drive_folders
+         SET shared_root_folder_id = $2,
+             shared_files_folder_id = $3,
+             shared_documents_folder_id = $4,
+             verified_at = NOW(),
+             updated_at = NOW()
+         WHERE workspace_id = $1`,
+        [workspaceId, nextSharedRoot, nextSharedFiles, nextSharedDocs]
+      );
+      tablesUpdated += 1;
+    }
+  }
+  const filesRes = await tx.query(
+    `SELECT * FROM workspace_drive_files WHERE workspace_id = $1`,
+    [workspaceId]
+  );
+  for (const f of filesRes.rows) {
+    const oldDriveId = String(f.drive_file_id);
+    const nextDriveId = idMap[oldDriveId] ?? oldDriveId;
+    const oldParentId = String(f.parent_folder_id);
+    const nextParentId = idMap[oldParentId] ?? oldParentId;
+    const oldMemberFolder = f.member_folder_id ? String(f.member_folder_id) : null;
+    const nextMemberFolder = remap(oldMemberFolder);
+    const mappedOwnerUid = idMap[oldDriveId] && String(f.owner_uid) === migration.sourceOwnerUid ? migration.destinationOwnerUid : String(f.owner_uid);
+    if (nextDriveId !== oldDriveId || nextParentId !== oldParentId || nextMemberFolder !== oldMemberFolder || mappedOwnerUid !== String(f.owner_uid)) {
+      await tx.query(
+        `UPDATE workspace_drive_files
+         SET drive_file_id = $3,
+             parent_folder_id = $4,
+             member_folder_id = $5,
+             owner_uid = $6,
+             updated_at = NOW()
+         WHERE workspace_id = $1 AND id = $2`,
+        [workspaceId, f.id, nextDriveId, nextParentId, nextMemberFolder, mappedOwnerUid]
+      );
+      tablesUpdated += 1;
+    }
+  }
+  const colRes = await tx.query(
+    `SELECT * FROM workspace_drive_collection_sync WHERE workspace_id = $1`,
+    [workspaceId]
+  );
+  for (const cs of colRes.rows) {
+    const nextColFolder = remap(cs.collection_folder_id ? String(cs.collection_folder_id) : null);
+    const nextSnapsFolder = remap(cs.snapshots_folder_id ? String(cs.snapshots_folder_id) : null);
+    const nextJournalFolder = remap(cs.journal_folder_id ? String(cs.journal_folder_id) : null);
+    const nextManifestFile = remap(cs.manifest_file_id ? String(cs.manifest_file_id) : null);
+    const nextSchemaFile = remap(cs.schema_file_id ? String(cs.schema_file_id) : null);
+    const nextLatestSnap = remap(
+      cs.latest_snapshot_file_id ? String(cs.latest_snapshot_file_id) : null
+    );
+    const nextJournalFile = remap(cs.journal_file_id ? String(cs.journal_file_id) : null);
+    let prevChanged = false;
+    let nextPrevSnapshots = cs.previous_snapshots_json ?? [];
+    const parsedPrev = Array.isArray(cs.previous_snapshots_json) ? cs.previous_snapshots_json : typeof cs.previous_snapshots_json === "string" ? (() => {
+      try {
+        const p = JSON.parse(String(cs.previous_snapshots_json));
+        return Array.isArray(p) ? p : [];
+      } catch {
+        return [];
+      }
+    })() : [];
+    const remappedPrev = parsedPrev.map((entry) => {
+      if (entry && typeof entry === "object" && "driveFileId" in entry) {
+        const oldSnapId = String(entry.driveFileId || "");
+        if (oldSnapId && idMap[oldSnapId] && idMap[oldSnapId] !== oldSnapId) {
+          prevChanged = true;
+          return { ...entry, driveFileId: idMap[oldSnapId] };
+        }
+      }
+      return entry;
+    });
+    nextPrevSnapshots = remappedPrev;
+    const changed = prevChanged || nextColFolder !== (cs.collection_folder_id ?? null) || nextSnapsFolder !== (cs.snapshots_folder_id ?? null) || nextJournalFolder !== (cs.journal_folder_id ?? null) || nextManifestFile !== (cs.manifest_file_id ?? null) || nextSchemaFile !== (cs.schema_file_id ?? null) || nextLatestSnap !== (cs.latest_snapshot_file_id ?? null) || nextJournalFile !== (cs.journal_file_id ?? null);
+    if (changed) {
+      await tx.query(
+        `UPDATE workspace_drive_collection_sync
+         SET collection_folder_id = $4,
+             snapshots_folder_id = $5,
+             journal_folder_id = $6,
+             manifest_file_id = $7,
+             schema_file_id = $8,
+             latest_snapshot_file_id = $9,
+             journal_file_id = $10,
+             previous_snapshots_json = $11::jsonb,
+             last_verified_at = NOW(),
+             updated_at = NOW()
+         WHERE workspace_id = $1 AND owner_uid = $2 AND collection_name = $3`,
+        [
+          workspaceId,
+          String(cs.owner_uid),
+          String(cs.collection_name),
+          nextColFolder,
+          nextSnapsFolder,
+          nextJournalFolder,
+          nextManifestFile,
+          nextSchemaFile,
+          nextLatestSnap,
+          nextJournalFile,
+          JSON.stringify(nextPrevSnapshots)
+        ]
+      );
+      tablesUpdated += 1;
+    }
+  }
+  const identRes = await tx.query(
+    `SELECT * FROM workspace_drive_folder_identities WHERE workspace_id = $1`,
+    [workspaceId]
+  );
+  for (const ident of identRes.rows) {
+    const oldFolderId = String(ident.drive_folder_id);
+    const nextFolderId = idMap[oldFolderId] ?? oldFolderId;
+    const oldParentId = ident.parent_folder_id ? String(ident.parent_folder_id) : null;
+    const nextParentId = remap(oldParentId);
+    if (nextFolderId !== oldFolderId || nextParentId !== oldParentId) {
+      await tx.query(
+        `UPDATE workspace_drive_folder_identities
+         SET previous_drive_folder_id = CASE WHEN $3 <> drive_folder_id THEN drive_folder_id ELSE previous_drive_folder_id END,
+             drive_folder_id = $3,
+             parent_folder_id = $4,
+             replaced_at = CASE WHEN $3 <> drive_folder_id THEN NOW() ELSE replaced_at END,
+             verification_status = 'verified',
+             verified_at = NOW(),
+             updated_at = NOW()
+         WHERE workspace_id = $1 AND folder_key = $2`,
+        [workspaceId, String(ident.folder_key), nextFolderId, nextParentId]
+      );
+      tablesUpdated += 1;
+    }
+  }
+  return { tablesUpdated };
+}
+function createDriveHandoverService(executor) {
+  const lifecycle = createWorkspaceLifecycleService(executor);
+  async function refreshMigrationCounts(migrationId) {
+    const agg = await executor.query(
+      `SELECT
+         COUNT(*) FILTER (WHERE item_kind = 'folder')::int AS folders,
+         COUNT(*) FILTER (WHERE item_kind = 'file')::int AS files,
+         COALESCE(SUM(size_bytes), 0)::bigint AS total_bytes,
+         COUNT(*) FILTER (WHERE transfer_strategy = 'ownership_transfer' AND status IN ('ownership_requested', 'ownership_accepted', 'verified'))::int AS own_req,
+         COUNT(*) FILTER (WHERE transfer_strategy = 'ownership_transfer' AND status IN ('ownership_accepted', 'verified'))::int AS own_acc,
+         COUNT(*) FILTER (WHERE status = 'copied' OR (status = 'verified' AND transfer_strategy = 'copy_stream'))::int AS copied,
+         COUNT(*) FILTER (WHERE status = 'verified')::int AS verified,
+         COUNT(*) FILTER (WHERE status = 'skipped')::int AS skipped,
+         COUNT(*) FILTER (WHERE status = 'failed')::int AS failed
+       FROM workspace_drive_handover_items
+       WHERE migration_id = $1`,
+      [migrationId]
+    );
+    const a = agg.rows[0] || {};
+    const updated = await executor.query(
+      `UPDATE workspace_drive_handover_migrations
+       SET total_discovered_folders = $2,
+           total_discovered_files = $3,
+           estimated_size_bytes = $4,
+           ownership_transfers_requested = $5,
+           ownership_transfers_accepted = $6,
+           files_copied = $7,
+           files_verified = $8,
+           files_skipped = $9,
+           files_failed = $10,
+           updated_at = NOW()
+       WHERE id = $1
+       RETURNING *`,
+      [
+        migrationId,
+        Number(a.folders || 0),
+        Number(a.files || 0),
+        Number(a.total_bytes || 0),
+        Number(a.own_req || 0),
+        Number(a.own_acc || 0),
+        Number(a.copied || 0),
+        Number(a.verified || 0),
+        Number(a.skipped || 0),
+        Number(a.failed || 0)
+      ]
+    );
+    return mapMigrationRow(updated.rows[0]);
+  }
+  async function readSyncWatermarkSeq(workspaceId, queryable = executor) {
+    try {
+      const res = await queryable.query(
+        `SELECT MAX(seq_no)::text AS max_seq FROM sync_operations WHERE workspace_id = $1`,
+        [workspaceId]
+      );
+      return Number(res.rows[0]?.max_seq || 0);
+    } catch {
+      return 0;
+    }
+  }
+  async function markMigrationFailed(migrationId, code, message) {
+    await refreshMigrationCounts(migrationId).catch(() => void 0);
+    const res = await executor.query(
+      `UPDATE workspace_drive_handover_migrations
+       SET status = 'failed_recoverable',
+           last_error_code = $2,
+           last_error_message = $3,
+           updated_at = NOW()
+       WHERE id = $1
+       RETURNING *`,
+      [migrationId, code.slice(0, 80), message.slice(0, 280)]
+    );
+    return mapMigrationRow(res.rows[0]);
+  }
+  async function executeTransfersUnlocked(params) {
+    const { migration, items, adapter } = params;
+    if (migration.driveType === "shared_drive") {
+      return migration;
+    }
+    const pendingItems = items.filter(
+      (i) => i.status === "pending" || i.status === "ownership_requested" || i.status === "failed"
+    );
+    const destAccount = migration.destinationGoogleAccount || "";
+    const parentIdMap = /* @__PURE__ */ new Map();
+    for (const item of items) {
+      if (item.destinationDriveId) {
+        parentIdMap.set(item.sourceDriveId, item.destinationDriveId);
+      }
+    }
+    const ownershipCandidates = pendingItems.filter(
+      (i) => i.transferStrategy === "ownership_transfer"
+    );
+    if (ownershipCandidates.length > 0) {
+      await executor.query(
+        `UPDATE workspace_drive_handover_migrations
+         SET status = 'ownership_transfer_in_progress', updated_at = NOW()
+         WHERE id = $1`,
+        [migration.id]
+      );
+      for (const item of ownershipCandidates) {
+        if (!adapter.requestAndVerifyOwnershipTransfer) {
+          await executor.query(
+            `UPDATE workspace_drive_handover_items
+             SET transfer_strategy = 'copy_stream', updated_at = NOW()
+             WHERE migration_id = $1 AND source_drive_id = $2`,
+            [migration.id, item.sourceDriveId]
+          );
+          item.transferStrategy = "copy_stream";
+          continue;
+        }
+        try {
+          const res = await adapter.requestAndVerifyOwnershipTransfer({
+            item,
+            destinationGoogleAccount: destAccount
+          });
+          if (res.accepted) {
+            await executor.query(
+              `UPDATE workspace_drive_handover_items
+               SET status = 'ownership_accepted',
+                   destination_drive_id = source_drive_id,
+                   destination_sha256 = source_sha256,
+                   attempts = attempts + 1,
+                   error_code = NULL,
+                   error_message = NULL,
+                   updated_at = NOW()
+               WHERE migration_id = $1 AND source_drive_id = $2`,
+              [migration.id, item.sourceDriveId]
+            );
+            item.status = "ownership_accepted";
+            item.destinationDriveId = item.sourceDriveId;
+            item.destinationSha256 = item.sourceSha256;
+            parentIdMap.set(item.sourceDriveId, item.sourceDriveId);
+          } else if (res.requested && adapter.streamCopyItem) {
+            await executor.query(
+              `UPDATE workspace_drive_handover_items
+               SET transfer_strategy = 'copy_stream',
+                   status = 'pending',
+                   attempts = attempts + 1,
+                   error_message = $3,
+                   updated_at = NOW()
+               WHERE migration_id = $1 AND source_drive_id = $2`,
+              [
+                migration.id,
+                item.sourceDriveId,
+                res.reason ? res.reason.slice(0, 280) : null
+              ]
+            );
+            item.transferStrategy = "copy_stream";
+            item.status = "pending";
+          } else {
+            await executor.query(
+              `UPDATE workspace_drive_handover_items
+               SET status = 'ownership_requested',
+                   attempts = attempts + 1,
+                   error_message = $3,
+                   updated_at = NOW()
+               WHERE migration_id = $1 AND source_drive_id = $2`,
+              [
+                migration.id,
+                item.sourceDriveId,
+                (res.reason || "Awaiting Google Drive ownership acceptance.").slice(0, 280)
+              ]
+            );
+            item.status = "ownership_requested";
+          }
+        } catch (err) {
+          const rawStatus = typeof err?.status === "number" ? Number(err.status) : 500;
+          const classified = classifyDriveHandoverHttpError(rawStatus);
+          const msg = (err instanceof Error ? err.message : String(err)).slice(0, 280);
+          await executor.query(
+            `UPDATE workspace_drive_handover_items
+             SET status = 'failed',
+                 error_code = $3,
+                 error_message = $4,
+                 attempts = attempts + 1,
+                 updated_at = NOW()
+             WHERE migration_id = $1 AND source_drive_id = $2`,
+            [migration.id, item.sourceDriveId, classified.code, msg]
+          );
+          item.status = "failed";
+        }
+      }
+    }
+    const copyFolders = sortFoldersTopologically(
+      items.filter(
+        (i) => i.transferStrategy === "copy_stream" && i.itemKind === "folder" && i.status !== "copied" && i.status !== "verified" && i.status !== "skipped"
+      )
+    );
+    const copyFiles = items.filter(
+      (i) => i.transferStrategy === "copy_stream" && i.itemKind === "file" && i.status !== "copied" && i.status !== "verified" && i.status !== "skipped"
+    );
+    if (copyFolders.length > 0 || copyFiles.length > 0) {
+      await executor.query(
+        `UPDATE workspace_drive_handover_migrations
+         SET status = 'copy_in_progress', updated_at = NOW()
+         WHERE id = $1`,
+        [migration.id]
+      );
+      const copyOne = async (item) => {
+        if (!adapter.streamCopyItem) {
+          await executor.query(
+            `UPDATE workspace_drive_handover_items
+             SET status = 'failed',
+                 error_code = 'COPY_ADAPTER_MISSING',
+                 error_message = 'Streaming copy adapter is not configured.',
+                 attempts = attempts + 1,
+                 updated_at = NOW()
+             WHERE migration_id = $1 AND source_drive_id = $2`,
+            [migration.id, item.sourceDriveId]
+          );
+          return;
+        }
+        try {
+          const destParent = item.sourceParentId ? parentIdMap.get(item.sourceParentId) ?? null : null;
+          const copied = await adapter.streamCopyItem({
+            item,
+            destinationParentId: destParent,
+            destinationGoogleAccount: destAccount
+          });
+          parentIdMap.set(item.sourceDriveId, copied.destinationDriveId);
+          await executor.query(
+            `UPDATE workspace_drive_handover_items
+             SET status = 'copied',
+                 destination_drive_id = $3,
+                 destination_parent_id = $4,
+                 destination_sha256 = $5,
+                 source_sha256 = COALESCE($6, source_sha256),
+                 resumable_session_uri = NULL,
+                 attempts = attempts + 1,
+                 error_code = NULL,
+                 error_message = NULL,
+                 updated_at = NOW()
+             WHERE migration_id = $1 AND source_drive_id = $2`,
+            [
+              migration.id,
+              item.sourceDriveId,
+              copied.destinationDriveId,
+              destParent,
+              copied.destinationSha256,
+              copied.sourceSha256 ?? null
+            ]
+          );
+        } catch (err) {
+          const rawStatus = typeof err?.status === "number" ? Number(err.status) : 500;
+          const classified = classifyDriveHandoverHttpError(rawStatus);
+          const msg = (err instanceof Error ? err.message : String(err)).slice(0, 280);
+          await executor.query(
+            `UPDATE workspace_drive_handover_items
+             SET status = 'failed',
+                 error_code = $3,
+                 error_message = $4,
+                 attempts = attempts + 1,
+                 updated_at = NOW()
+             WHERE migration_id = $1 AND source_drive_id = $2`,
+            [migration.id, item.sourceDriveId, classified.code, msg]
+          );
+        }
+      };
+      for (const folder of copyFolders) {
+        await copyOne(folder);
+      }
+      await runBoundedConcurrency(copyFiles, params.concurrency ?? 3, copyOne);
+    }
+    return refreshMigrationCounts(migration.id);
+  }
+  async function verifyTransfersUnlocked(params) {
+    const { migration, adapter } = params;
+    await executor.query(
+      `UPDATE workspace_drive_handover_migrations
+       SET status = 'verification_in_progress', updated_at = NOW()
+       WHERE id = $1`,
+      [migration.id]
+    );
+    if (migration.driveType === "shared_drive") {
+      if (!adapter.verifySharedDriveOrganizer) {
+        return markMigrationFailed(
+          migration.id,
+          "SHARED_DRIVE_VERIFIER_REQUIRED",
+          "Shared Drive organizer verification adapter is required."
+        );
+      }
+      const check = await adapter.verifySharedDriveOrganizer({
+        sharedDriveId: migration.sharedDriveId || migration.sourceRootFolderId || "",
+        destinationGoogleAccount: migration.destinationGoogleAccount || ""
+      });
+      if (!check.isOrganizer) {
+        return markMigrationFailed(
+          migration.id,
+          "SHARED_DRIVE_ORGANIZER_REQUIRED",
+          check.reason || "New Company Admin must be granted Organizer access on the Shared Drive."
+        );
+      }
+      await executor.query(
+        `UPDATE workspace_drive_handover_migrations
+         SET status = 'cutover_ready',
+             destination_root_folder_id = source_root_folder_id,
+             last_error_code = NULL,
+             last_error_message = NULL,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [migration.id]
+      );
+      return refreshMigrationCounts(migration.id);
+    }
+    const latestItemsRes = await executor.query(
+      `SELECT * FROM workspace_drive_handover_items WHERE migration_id = $1`,
+      [migration.id]
+    );
+    const latestItems = latestItemsRes.rows.map(mapItemRow);
+    let anyUnverified = false;
+    let firstFailureCode = null;
+    let firstFailureMessage = null;
+    for (const item of latestItems) {
+      if (item.status === "skipped" || item.status === "verified") continue;
+      if (item.status !== "copied" && item.status !== "ownership_accepted") {
+        anyUnverified = true;
+        firstFailureCode = firstFailureCode ?? (item.errorCode || "ITEM_NOT_COPIED");
+        firstFailureMessage = firstFailureMessage ?? (item.errorMessage || `Item ${item.sourceDriveId} is in state ${item.status}.`);
+        continue;
+      }
+      if (!item.destinationDriveId) {
+        anyUnverified = true;
+        firstFailureCode = firstFailureCode ?? "MISSING_DEST_ID";
+        firstFailureMessage = firstFailureMessage ?? "Destination Drive ID missing.";
+        await executor.query(
+          `UPDATE workspace_drive_handover_items
+           SET status = 'failed',
+               error_code = 'MISSING_DEST_ID',
+               error_message = 'Destination Drive ID missing.',
+               updated_at = NOW()
+           WHERE migration_id = $1 AND source_drive_id = $2`,
+          [migration.id, item.sourceDriveId]
+        );
+        continue;
+      }
+      if (item.itemKind === "file" && item.sourceSha256 && item.destinationSha256 && item.sourceSha256.toLowerCase() !== item.destinationSha256.toLowerCase()) {
+        anyUnverified = true;
+        firstFailureCode = firstFailureCode ?? "CHECKSUM_MISMATCH";
+        firstFailureMessage = firstFailureMessage ?? "Destination file checksum does not match source.";
+        await executor.query(
+          `UPDATE workspace_drive_handover_items
+           SET status = 'failed',
+               error_code = 'CHECKSUM_MISMATCH',
+               error_message = 'Destination file checksum does not match source.',
+               updated_at = NOW()
+           WHERE migration_id = $1 AND source_drive_id = $2`,
+          [migration.id, item.sourceDriveId]
+        );
+        continue;
+      }
+      if (adapter.verifyItemIntegrity) {
+        try {
+          const check = await adapter.verifyItemIntegrity({ item });
+          if (!check.ok) {
+            anyUnverified = true;
+            firstFailureCode = firstFailureCode ?? "INTEGRITY_CHECK_FAILED";
+            firstFailureMessage = firstFailureMessage ?? (check.reason || "Integrity verification failed.");
+            await executor.query(
+              `UPDATE workspace_drive_handover_items
+               SET status = 'failed',
+                   error_code = 'INTEGRITY_CHECK_FAILED',
+                   error_message = $3,
+                   verification_details_json = $4::jsonb,
+                   updated_at = NOW()
+               WHERE migration_id = $1 AND source_drive_id = $2`,
+              [
+                migration.id,
+                item.sourceDriveId,
+                (check.reason || "Integrity verification failed.").slice(0, 280),
+                JSON.stringify({ ok: false, reason: check.reason || null, ...check.details || {} })
+              ]
+            );
+            continue;
+          }
+          await executor.query(
+            `UPDATE workspace_drive_handover_items
+             SET status = 'verified',
+                 verified_at = NOW(),
+                 verification_details_json = $3::jsonb,
+                 error_code = NULL,
+                 error_message = NULL,
+                 updated_at = NOW()
+             WHERE migration_id = $1 AND source_drive_id = $2`,
+            [
+              migration.id,
+              item.sourceDriveId,
+              JSON.stringify({ ok: true, ...check.details || {} })
+            ]
+          );
+        } catch (err) {
+          anyUnverified = true;
+          const rawStatus = typeof err?.status === "number" ? Number(err.status) : 500;
+          const classified = classifyDriveHandoverHttpError(rawStatus);
+          const msg = (err instanceof Error ? err.message : String(err)).slice(0, 280);
+          firstFailureCode = firstFailureCode ?? classified.code;
+          firstFailureMessage = firstFailureMessage ?? msg;
+          await executor.query(
+            `UPDATE workspace_drive_handover_items
+             SET status = 'failed',
+                 error_code = $3,
+                 error_message = $4,
+                 updated_at = NOW()
+             WHERE migration_id = $1 AND source_drive_id = $2`,
+            [migration.id, item.sourceDriveId, classified.code, msg]
+          );
+        }
+        continue;
+      }
+      await executor.query(
+        `UPDATE workspace_drive_handover_items
+         SET status = 'verified',
+             verified_at = NOW(),
+             updated_at = NOW()
+         WHERE migration_id = $1 AND source_drive_id = $2`,
+        [migration.id, item.sourceDriveId]
+      );
+    }
+    const refreshed = await refreshMigrationCounts(migration.id);
+    const nextStatus = anyUnverified || refreshed.filesFailed > 0 ? "failed_recoverable" : "cutover_ready";
+    const destRoot = nextStatus === "cutover_ready" && migration.sourceRootFolderId ? latestItems.find((i) => i.sourceDriveId === migration.sourceRootFolderId)?.destinationDriveId ?? migration.destinationRootFolderId : migration.destinationRootFolderId;
+    const updated = await executor.query(
+      `UPDATE workspace_drive_handover_migrations
+       SET status = $2,
+           destination_root_folder_id = COALESCE($3, destination_root_folder_id),
+           last_error_code = CASE WHEN $2 = 'failed_recoverable' THEN $4 ELSE NULL END,
+           last_error_message = CASE WHEN $2 = 'failed_recoverable' THEN $5 ELSE NULL END,
+           updated_at = NOW()
+       WHERE id = $1
+       RETURNING *`,
+      [
+        migration.id,
+        nextStatus,
+        destRoot ?? null,
+        (firstFailureCode || "VERIFICATION_INCOMPLETE").slice(0, 80),
+        (firstFailureMessage || "One or more items failed verification; old Drive connection preserved.").slice(0, 280)
+      ]
+    );
+    return mapMigrationRow(updated.rows[0]);
+  }
+  return {
+    async startMigration(input) {
+      await lifecycle.assertActiveMember(input.workspaceId, input.callerUid, { requireAdmin: true });
+      const activeRes = await executor.query(
+        `SELECT * FROM workspace_drive_handover_migrations
+         WHERE workspace_id = $1
+           AND handover_kind = $2
+           AND source_owner_uid = $3
+           AND status NOT IN ('completed', 'failed_recoverable')
+         LIMIT 1`,
+        [input.workspaceId, input.handoverKind, input.sourceOwnerUid]
+      );
+      if (activeRes.rows[0]) {
+        throw new DriveHandoverError(
+          409,
+          "HANDOVER_ALREADY_ACTIVE",
+          "A Drive handover migration is already in progress for this owner."
+        );
+      }
+      const watermarkSeq = await readSyncWatermarkSeq(input.workspaceId);
+      const id = `dh_${Date.now()}_${crypto35.randomBytes(6).toString("hex")}`;
+      const sharedDriveId = input.sharedDriveId ?? (input.driveType === "shared_drive" ? input.sourceRootFolderId ?? null : null);
+      const inserted = await executor.query(
+        `INSERT INTO workspace_drive_handover_migrations (
+           id, workspace_id, handover_kind, source_owner_uid, destination_owner_uid,
+           drive_type, status, source_root_folder_id, shared_drive_id, source_google_account,
+           destination_google_account, inventory_watermark_seq, idempotency_key, started_by_uid
+         ) VALUES (
+           $1, $2, $3, $4, $5,
+           $6, 'initiated', $7, $8, $9,
+           $10, $11, $12, $13
+         )
+         RETURNING *`,
+        [
+          id,
+          input.workspaceId,
+          input.handoverKind,
+          input.sourceOwnerUid,
+          input.destinationOwnerUid,
+          input.driveType,
+          input.sourceRootFolderId ?? null,
+          sharedDriveId,
+          input.sourceGoogleAccount ?? null,
+          input.destinationGoogleAccount ?? null,
+          watermarkSeq,
+          input.idempotencyKey ?? null,
+          input.callerUid
+        ]
+      );
+      await recordOwnershipAuditEvent(executor, {
+        workspaceId: input.workspaceId,
+        actorUid: input.callerUid,
+        previousAdminUid: input.sourceOwnerUid,
+        newAdminUid: input.destinationOwnerUid,
+        operation: "drive_handover_started",
+        result: "pending",
+        details: {
+          migrationId: id,
+          handoverKind: input.handoverKind,
+          driveType: input.driveType,
+          watermarkSeq
+        }
+      });
+      return mapMigrationRow(inserted.rows[0]);
+    },
+    async getMigration(input) {
+      await lifecycle.assertActiveMember(input.workspaceId, input.callerUid, { requireAdmin: true });
+      const migRes = await executor.query(
+        `SELECT * FROM workspace_drive_handover_migrations WHERE id = $1 AND workspace_id = $2`,
+        [input.migrationId, input.workspaceId]
+      );
+      if (!migRes.rows[0]) {
+        throw new DriveHandoverError(404, "HANDOVER_NOT_FOUND", "Drive handover migration not found.");
+      }
+      const itemsRes = await executor.query(
+        `SELECT * FROM workspace_drive_handover_items WHERE migration_id = $1 ORDER BY item_kind DESC, source_drive_id ASC`,
+        [input.migrationId]
+      );
+      return {
+        migration: mapMigrationRow(migRes.rows[0]),
+        items: itemsRes.rows.map(mapItemRow)
+      };
+    },
+    async bindAuthorization(input) {
+      const { migration } = await this.getMigration(input);
+      if (migration.status === "completed" || migration.status === "destination_activated") {
+        throw new DriveHandoverError(
+          409,
+          "HANDOVER_ALREADY_COMPLETED",
+          "Cannot rebind OAuth credentials after Drive handover cutover is completed."
+        );
+      }
+      const updated = input.role === "source" ? await executor.query(
+        `UPDATE workspace_drive_handover_migrations
+               SET source_google_account = COALESCE($2, source_google_account),
+                   source_token_ref = $3,
+                   source_authorized_at = NOW(),
+                   source_root_folder_id = COALESCE($4, source_root_folder_id),
+                   shared_drive_id = COALESCE($5, shared_drive_id),
+                   status = CASE
+                     WHEN status IN ('initiated', 'source_authorization_pending') THEN 'destination_authorization_pending'
+                     ELSE status
+                   END,
+                   last_error_code = NULL,
+                   last_error_message = NULL,
+                   updated_at = NOW()
+               WHERE id = $1
+               RETURNING *`,
+        [
+          migration.id,
+          input.googleAccount ?? null,
+          input.tokenRef,
+          input.sourceRootFolderId ?? null,
+          input.sharedDriveId ?? null
+        ]
+      ) : await executor.query(
+        `UPDATE workspace_drive_handover_migrations
+               SET destination_google_account = COALESCE($2, destination_google_account),
+                   destination_token_ref = $3,
+                   destination_authorized_at = NOW(),
+                   shared_drive_id = COALESCE($4, shared_drive_id),
+                   last_error_code = NULL,
+                   last_error_message = NULL,
+                   updated_at = NOW()
+               WHERE id = $1
+               RETURNING *`,
+        [
+          migration.id,
+          input.googleAccount ?? null,
+          input.tokenRef,
+          input.sharedDriveId ?? null
+        ]
+      );
+      await recordOwnershipAuditEvent(executor, {
+        workspaceId: input.workspaceId,
+        actorUid: input.callerUid,
+        previousAdminUid: migration.sourceOwnerUid,
+        newAdminUid: migration.destinationOwnerUid,
+        operation: "drive_handover_oauth_bound",
+        result: "succeeded",
+        details: {
+          migrationId: migration.id,
+          role: input.role,
+          googleAccount: input.googleAccount ?? void 0
+        }
+      });
+      return mapMigrationRow(updated.rows[0]);
+    },
+    async updateItemResumableProgress(input) {
+      await executor.query(
+        `UPDATE workspace_drive_handover_items
+         SET resumable_session_uri = $3,
+             bytes_transferred = $4,
+             source_sha256 = COALESCE($5, source_sha256),
+             updated_at = NOW()
+         WHERE migration_id = $1 AND source_drive_id = $2`,
+        [
+          input.migrationId,
+          input.sourceDriveId,
+          input.resumableSessionUri,
+          Math.max(0, Math.floor(input.bytesTransferred || 0)),
+          input.sourceSha256 ?? null
+        ]
+      );
+    },
+    /**
+     * Durable paginated Drive inventory discovery.
+     * Supports recursive BFS traversal with PG-persisted folder queue + page cursor
+     * (resumes across restarts without duplicating items or holding tree in memory).
+     */
+    async runInventory(input) {
+      const lockOutcome = await executor.withAdvisoryLock(
+        `drive_handover_exec:${input.migrationId}`,
+        async () => {
+          const { migration } = await this.getMigration(input);
+          if (migration.status === "completed" || migration.status === "destination_activated") {
+            throw new DriveHandoverError(
+              409,
+              "HANDOVER_ALREADY_COMPLETED",
+              "Drive handover has already been cut over."
+            );
+          }
+          if (migration.driveType === "shared_drive") {
+            await executor.query(
+              `UPDATE workspace_drive_handover_migrations
+               SET status = 'verification_in_progress', updated_at = NOW()
+               WHERE id = $1`,
+              [migration.id]
+            );
+            if (!input.adapter.verifySharedDriveOrganizer) {
+              throw new DriveHandoverError(
+                400,
+                "SHARED_DRIVE_VERIFIER_REQUIRED",
+                "Shared Drive organizer verification adapter is required."
+              );
+            }
+            const targetSharedDriveId = migration.sharedDriveId || migration.sourceRootFolderId || "";
+            const check = await input.adapter.verifySharedDriveOrganizer({
+              sharedDriveId: targetSharedDriveId,
+              destinationGoogleAccount: migration.destinationGoogleAccount || ""
+            });
+            if (!check.isOrganizer) {
+              return markMigrationFailed(
+                migration.id,
+                "SHARED_DRIVE_ORGANIZER_REQUIRED",
+                check.reason || "New Company Admin must be granted Organizer access on the Shared Drive."
+              );
+            }
+            if (targetSharedDriveId) {
+              await executor.query(
+                `INSERT INTO workspace_drive_handover_items (
+                   migration_id, source_drive_id, destination_drive_id, source_name, item_kind,
+                   mime_type, size_bytes, transfer_strategy, status, verified_at
+                 ) VALUES ($1, $2, $2, 'Shared Drive Root', 'folder', 'application/vnd.google-apps.folder', 0, 'preserve_shared_drive', 'verified', NOW())
+                 ON CONFLICT (migration_id, source_drive_id) DO UPDATE
+                 SET status = 'verified',
+                     destination_drive_id = EXCLUDED.destination_drive_id,
+                     verified_at = NOW()`,
+                [migration.id, targetSharedDriveId]
+              );
+            }
+            await refreshMigrationCounts(migration.id);
+            const ready = await executor.query(
+              `UPDATE workspace_drive_handover_migrations
+               SET status = 'cutover_ready',
+                   destination_root_folder_id = COALESCE(source_root_folder_id, shared_drive_id),
+                   last_error_code = NULL,
+                   last_error_message = NULL,
+                   updated_at = NOW()
+               WHERE id = $1
+               RETURNING *`,
+              [migration.id]
+            );
+            return mapMigrationRow(ready.rows[0]);
+          }
+          if (input.requireOAuthBinding && !migration.sourceTokenRef) {
+            throw new DriveHandoverError(
+              401,
+              "SOURCE_OAUTH_REQUIRED",
+              "Source Google Drive OAuth authorization is required before inventory."
+            );
+          }
+          if (!input.adapter.listInventoryPage || !migration.sourceRootFolderId) {
+            throw new DriveHandoverError(
+              400,
+              "INVENTORY_ADAPTER_REQUIRED",
+              "Source root folder ID and inventory adapter are required for My Drive handover."
+            );
+          }
+          await executor.query(
+            `UPDATE workspace_drive_handover_migrations
+             SET status = 'inventory_in_progress',
+                 last_error_code = NULL,
+                 last_error_message = NULL,
+                 updated_at = NOW()
+             WHERE id = $1`,
+            [migration.id]
+          );
+          try {
+            if (input.adapter.supportsFolderQueueTraversal) {
+              const existingFoldersRes = await executor.query(
+                `SELECT source_drive_id FROM workspace_drive_handover_items
+                 WHERE migration_id = $1 AND item_kind = 'folder'`,
+                [migration.id]
+              );
+              const existingFolderIds = new Set(
+                existingFoldersRes.rows.map((r) => String(r.source_drive_id))
+              );
+              let queue = migration.pendingFolderQueue.length > 0 ? [...migration.pendingFolderQueue] : existingFolderIds.size === 0 ? [migration.sourceRootFolderId] : [];
+              let cursor = migration.checkpointCursor;
+              const knownQueued = /* @__PURE__ */ new Set([...existingFolderIds, ...queue]);
+              if (migration.pendingFolderQueue.length === 0 && queue.length > 0) {
+                await executor.query(
+                  `UPDATE workspace_drive_handover_migrations
+                   SET pending_folder_queue_json = $2::jsonb, updated_at = NOW()
+                   WHERE id = $1`,
+                  [migration.id, JSON.stringify(queue)]
+                );
+              }
+              const seenFolderCursors = /* @__PURE__ */ new Map();
+              while (queue.length > 0) {
+                const currentFolderId = queue[0];
+                const page = await input.adapter.listInventoryPage({
+                  sourceRootFolderId: migration.sourceRootFolderId,
+                  folderId: currentFolderId,
+                  cursor
+                });
+                const newlyDiscoveredSubfolders = [];
+                await executor.transaction(async (tx) => {
+                  for (const entry of page.items) {
+                    const strategy = entry.skipReason ? "skip" : entry.ownershipTransferEligible ? "ownership_transfer" : "copy_stream";
+                    const status = entry.skipReason ? "skipped" : "pending";
+                    await tx.query(
+                      `INSERT INTO workspace_drive_handover_items (
+                         migration_id, source_drive_id, source_parent_id, source_name, item_kind,
+                         mime_type, size_bytes, source_sha256, md5_checksum, is_shortcut,
+                         shortcut_target_id, owned_by_me, can_copy, drive_owner_email,
+                         transfer_strategy, status, skip_reason
+                       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+                       ON CONFLICT (migration_id, source_drive_id) DO NOTHING`,
+                      [
+                        migration.id,
+                        entry.sourceDriveId,
+                        entry.sourceParentId,
+                        entry.sourceName ?? entry.sourceDriveId,
+                        entry.itemKind,
+                        entry.mimeType || "application/octet-stream",
+                        Math.max(0, Math.floor(entry.sizeBytes || 0)),
+                        entry.sourceSha256 ?? null,
+                        entry.md5Checksum ?? null,
+                        Boolean(entry.isShortcut),
+                        entry.shortcutTargetId ?? null,
+                        Boolean(entry.ownedByMe),
+                        entry.canCopy !== false,
+                        entry.driveOwnerEmail ?? null,
+                        strategy,
+                        status,
+                        entry.skipReason ?? null
+                      ]
+                    );
+                    if (entry.itemKind === "folder" && !entry.isShortcut && !entry.skipReason && entry.sourceDriveId !== currentFolderId && !knownQueued.has(entry.sourceDriveId)) {
+                      knownQueued.add(entry.sourceDriveId);
+                      newlyDiscoveredSubfolders.push(entry.sourceDriveId);
+                    }
+                  }
+                  queue.push(...newlyDiscoveredSubfolders);
+                  let nextCursor = page.nextCursor;
+                  if (nextCursor) {
+                    const seenSet = seenFolderCursors.get(currentFolderId) ?? /* @__PURE__ */ new Set();
+                    if (seenSet.has(nextCursor)) {
+                      nextCursor = null;
+                    } else {
+                      seenSet.add(nextCursor);
+                      seenFolderCursors.set(currentFolderId, seenSet);
+                    }
+                  }
+                  if (nextCursor) {
+                    cursor = nextCursor;
+                  } else {
+                    queue.shift();
+                    cursor = null;
+                  }
+                  await tx.query(
+                    `UPDATE workspace_drive_handover_migrations
+                     SET checkpoint_cursor = $2,
+                         pending_folder_queue_json = $3::jsonb,
+                         updated_at = NOW()
+                     WHERE id = $1`,
+                    [migration.id, cursor, JSON.stringify(queue)]
+                  );
+                });
+              }
+              const rootCheck = await executor.query(
+                `SELECT skip_reason FROM workspace_drive_handover_items
+                 WHERE migration_id = $1 AND source_drive_id = $2`,
+                [migration.id, migration.sourceRootFolderId]
+              );
+              const rootSkip = rootCheck.rows[0]?.skip_reason;
+              if (rootSkip === "SOURCE_FOLDER_PERMISSION_DENIED" || rootSkip === "SOURCE_FOLDER_NOT_FOUND") {
+                return markMigrationFailed(
+                  migration.id,
+                  rootSkip,
+                  `Source root folder ${migration.sourceRootFolderId} could not be listed (${rootSkip}).`
+                );
+              }
+            } else {
+              let cursor = migration.checkpointCursor;
+              const seenCursors = /* @__PURE__ */ new Set();
+              do {
+                const page = await input.adapter.listInventoryPage({
+                  sourceRootFolderId: migration.sourceRootFolderId,
+                  cursor
+                });
+                for (const entry of page.items) {
+                  const strategy = entry.skipReason ? "skip" : entry.ownershipTransferEligible ? "ownership_transfer" : "copy_stream";
+                  const status = entry.skipReason ? "skipped" : "pending";
+                  await executor.query(
+                    `INSERT INTO workspace_drive_handover_items (
+                       migration_id, source_drive_id, source_parent_id, source_name, item_kind,
+                       mime_type, size_bytes, source_sha256, md5_checksum, is_shortcut,
+                       shortcut_target_id, owned_by_me, can_copy, drive_owner_email,
+                       transfer_strategy, status, skip_reason
+                     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+                     ON CONFLICT (migration_id, source_drive_id) DO NOTHING`,
+                    [
+                      migration.id,
+                      entry.sourceDriveId,
+                      entry.sourceParentId,
+                      entry.sourceName ?? entry.sourceDriveId,
+                      entry.itemKind,
+                      entry.mimeType || "application/octet-stream",
+                      Math.max(0, Math.floor(entry.sizeBytes || 0)),
+                      entry.sourceSha256 ?? null,
+                      entry.md5Checksum ?? null,
+                      Boolean(entry.isShortcut),
+                      entry.shortcutTargetId ?? null,
+                      Boolean(entry.ownedByMe),
+                      entry.canCopy !== false,
+                      entry.driveOwnerEmail ?? null,
+                      strategy,
+                      status,
+                      entry.skipReason ?? null
+                    ]
+                  );
+                }
+                cursor = page.nextCursor;
+                if (cursor) {
+                  if (seenCursors.has(cursor)) break;
+                  seenCursors.add(cursor);
+                }
+                await executor.query(
+                  `UPDATE workspace_drive_handover_migrations SET checkpoint_cursor = $2, updated_at = NOW() WHERE id = $1`,
+                  [migration.id, cursor]
+                );
+              } while (cursor);
+            }
+          } catch (err) {
+            const rawStatus = typeof err?.status === "number" ? Number(err.status) : 500;
+            const classified = classifyDriveHandoverHttpError(rawStatus);
+            const msg = err instanceof Error ? err.message : String(err);
+            return markMigrationFailed(migration.id, classified.code, msg);
+          }
+          return refreshMigrationCounts(migration.id);
+        }
+      );
+      if (!lockOutcome.acquired) {
+        throw new DriveHandoverError(
+          409,
+          "HANDOVER_EXECUTION_BUSY",
+          "Another Drive handover inventory job is currently active for this migration.",
+          true
+        );
+      }
+      return lockOutcome.result;
+    },
+    /**
+     * Executes ownership transfer and streaming copy stages ONLY (without auto-completing verification).
+     */
+    async executeTransfers(input) {
+      const lockOutcome = await executor.withAdvisoryLock(
+        `drive_handover_exec:${input.migrationId}`,
+        async () => {
+          const { migration, items } = await this.getMigration(input);
+          if (migration.status === "completed" || migration.status === "destination_activated") {
+            throw new DriveHandoverError(
+              409,
+              "HANDOVER_ALREADY_COMPLETED",
+              "Drive handover has already been cut over."
+            );
+          }
+          if (input.requireOAuthBinding && migration.driveType !== "shared_drive" && (!migration.sourceTokenRef || !migration.destinationTokenRef)) {
+            throw new DriveHandoverError(
+              401,
+              "OAUTH_BINDING_REQUIRED",
+              "Both source and destination Google Drive OAuth connections must be bound before transfer."
+            );
+          }
+          const updated = await executeTransfersUnlocked({
+            migration,
+            items,
+            adapter: input.adapter,
+            concurrency: input.concurrency
+          });
+          if (updated.filesFailed > 0) {
+            return markMigrationFailed(
+              migration.id,
+              "ITEM_TRANSFER_FAILED",
+              `${updated.filesFailed} Drive item(s) failed during transfer; inspect errors and retry.`
+            );
+          }
+          return updated;
+        }
+      );
+      if (!lockOutcome.acquired) {
+        throw new DriveHandoverError(
+          409,
+          "HANDOVER_EXECUTION_BUSY",
+          "Another Drive handover worker is currently executing transfers for this migration.",
+          true
+        );
+      }
+      return lockOutcome.result;
+    },
+    /**
+     * Verifies destination Drive existence, parent hierarchy, sizes, SHA-256 / MD5 checksums,
+     * and Parquet/ZSTD readability before allowing cutover_ready.
+     */
+    async verifyTransfers(input) {
+      const lockOutcome = await executor.withAdvisoryLock(
+        `drive_handover_exec:${input.migrationId}`,
+        async () => {
+          const { migration } = await this.getMigration(input);
+          if (migration.status === "completed" || migration.status === "destination_activated") {
+            throw new DriveHandoverError(
+              409,
+              "HANDOVER_ALREADY_COMPLETED",
+              "Drive handover has already been cut over."
+            );
+          }
+          return verifyTransfersUnlocked({
+            migration,
+            adapter: input.adapter
+          });
+        }
+      );
+      if (!lockOutcome.acquired) {
+        throw new DriveHandoverError(
+          409,
+          "HANDOVER_EXECUTION_BUSY",
+          "Another Drive handover worker is currently verifying this migration.",
+          true
+        );
+      }
+      return lockOutcome.result;
+    },
+    /**
+     * Executes ownership transfers (only marked accepted when API confirms!) and
+     * bounded-concurrency streaming copies, then verifies SHA-256 / Parquet integrity
+     * BEFORE marking the migration cutover_ready.
+     */
+    async executeAndVerify(input) {
+      const lockOutcome = await executor.withAdvisoryLock(
+        `drive_handover_exec:${input.migrationId}`,
+        async () => {
+          const { migration, items } = await this.getMigration(input);
+          if (migration.driveType === "shared_drive") {
+            return verifyTransfersUnlocked({ migration, adapter: input.adapter });
+          }
+          if (input.requireOAuthBinding && (!migration.sourceTokenRef || !migration.destinationTokenRef)) {
+            throw new DriveHandoverError(
+              401,
+              "OAUTH_BINDING_REQUIRED",
+              "Both source and destination Google Drive OAuth connections must be bound before transfer."
+            );
+          }
+          await executeTransfersUnlocked({
+            migration,
+            items,
+            adapter: input.adapter,
+            concurrency: input.concurrency
+          });
+          return verifyTransfersUnlocked({ migration, adapter: input.adapter });
+        }
+      );
+      if (!lockOutcome.acquired) {
+        throw new DriveHandoverError(
+          409,
+          "HANDOVER_EXECUTION_BUSY",
+          "Another Drive handover worker is currently running for this migration.",
+          true
+        );
+      }
+      return lockOutcome.result;
+    },
+    /**
+     * Resumes an interrupted or failed_recoverable handover migration safely from its
+     * persisted checkpoint / pending folder queue / resumable upload URIs.
+     */
+    async retryMigration(input) {
+      const { migration } = await this.getMigration(input);
+      if (migration.status === "completed" || migration.status === "destination_activated") {
+        throw new DriveHandoverError(
+          409,
+          "HANDOVER_ALREADY_COMPLETED",
+          "Cannot retry a handover migration that has already been completed."
+        );
+      }
+      if (migration.driveType === "shared_drive") {
+        return this.runInventory(input);
+      }
+      const needsInventory = migration.pendingFolderQueue.length > 0 || Boolean(migration.checkpointCursor) || migration.totalDiscoveredFolders === 0 && migration.totalDiscoveredFiles === 0;
+      if (needsInventory) {
+        const afterInv = await this.runInventory(input);
+        if (afterInv.status === "failed_recoverable") {
+          return afterInv;
+        }
+      }
+      return this.executeAndVerify(input);
+    },
+    /**
+     * Atomically activates destination Drive mapping inside a PostgreSQL advisory-locked
+     * transaction ONLY after status === 'cutover_ready'. Remaps all Stage 2 canonical IDs
+     * and checks seq_no delta watermark so concurrent CRM writes are never lost.
+     */
+    async cutoverAndActivate(input) {
+      await lifecycle.assertActiveMember(input.workspaceId, input.callerUid, { requireAdmin: true });
+      const lockOutcome = await runAdvisoryLockTransaction(
+        executor,
+        `drive_cutover:${input.workspaceId}`,
+        async (tx) => {
+          const migRes = await tx.query(
+            `SELECT * FROM workspace_drive_handover_migrations
+             WHERE id = $1 AND workspace_id = $2
+             FOR UPDATE`,
+            [input.migrationId, input.workspaceId]
+          );
+          if (!migRes.rows[0]) {
+            throw new DriveHandoverError(
+              404,
+              "HANDOVER_NOT_FOUND",
+              "Drive handover migration not found."
+            );
+          }
+          const migration = mapMigrationRow(migRes.rows[0]);
+          if (migration.status !== "cutover_ready") {
+            throw new DriveHandoverError(
+              409,
+              "NOT_CUTOVER_READY",
+              `Cannot cut over Drive connection from status "${migration.status}". Verification must succeed first.`
+            );
+          }
+          const itemsRes = await tx.query(
+            `SELECT * FROM workspace_drive_handover_items WHERE migration_id = $1`,
+            [migration.id]
+          );
+          const items = itemsRes.rows.map(mapItemRow);
+          const unverified = items.find(
+            (i) => i.status !== "verified" && i.status !== "skipped"
+          );
+          if (unverified) {
+            throw new DriveHandoverError(
+              409,
+              "UNVERIFIED_ITEMS_REMAIN",
+              `Item ${unverified.sourceDriveId} is in state "${unverified.status}". All non-skipped items must pass verification before cutover.`
+            );
+          }
+          const currentSeq = await readSyncWatermarkSeq(input.workspaceId, tx);
+          const deltaChangesDetected = currentSeq > migration.inventoryWatermarkSeq;
+          const idMap = {};
+          for (const item of items) {
+            if (item.status === "verified" && item.destinationDriveId) {
+              idMap[item.sourceDriveId] = item.destinationDriveId;
+            }
+          }
+          const destRootId = migration.destinationRootFolderId ?? (migration.sourceRootFolderId ? idMap[migration.sourceRootFolderId] ?? null : null);
+          await cutoverStage2DriveReferencesInTx(tx, {
+            workspaceId: input.workspaceId,
+            migration,
+            idMap,
+            destinationRootFolderId: destRootId,
+            promotedTokenRef: input.promotedTokenRef
+          });
+          if (input.onActivateCanonicalIds) {
+            await input.onActivateCanonicalIds({
+              idMap,
+              destinationRootFolderId: destRootId,
+              deltaChangesDetected,
+              tx
+            });
+          }
+          const nextStatus = deltaChangesDetected ? "old_connection_retirement_pending" : "completed";
+          const updated = await tx.query(
+            `UPDATE workspace_drive_handover_migrations
+             SET status = $2,
+                 destination_root_folder_id = $3,
+                 activated_at = NOW(),
+                 completed_at = CASE WHEN $2 = 'completed' THEN NOW() ELSE NULL END,
+                 last_error_code = NULL,
+                 last_error_message = NULL,
+                 updated_at = NOW()
+             WHERE id = $1
+             RETURNING *`,
+            [migration.id, nextStatus, destRootId]
+          );
+          await recordOwnershipAuditEvent(tx, {
+            workspaceId: input.workspaceId,
+            actorUid: input.callerUid,
+            previousAdminUid: migration.sourceOwnerUid,
+            newAdminUid: migration.destinationOwnerUid,
+            operation: "drive_handover_cutover",
+            result: "succeeded",
+            details: {
+              migrationId: migration.id,
+              driveType: migration.driveType,
+              mappedItems: Object.keys(idMap).length,
+              deltaChangesDetected,
+              nextStatus
+            }
+          });
+          return {
+            migration: mapMigrationRow(updated.rows[0]),
+            idMap,
+            deltaChangesDetected
+          };
+        }
+      );
+      if (!lockOutcome.acquired) {
+        throw new DriveHandoverError(
+          409,
+          "HANDOVER_EXECUTION_BUSY",
+          "Another Drive cutover transaction is currently running for this workspace.",
+          true
+        );
+      }
+      return lockOutcome.result;
+    }
+  };
+}
+
+// src/lib/googleDriveHandoverAdapter.ts
+import crypto36 from "node:crypto";
+var HANDOVER_SOURCE_TOKEN_UID_PREFIX = "handover_src_";
+var HANDOVER_DEST_TOKEN_UID_PREFIX = "handover_dst_";
+var DEFAULT_RESUMABLE_CHUNK_BYTES = 5 * 1024 * 1024;
+var PARQUET_VERIFY_MAX_BYTES = 128 * 1024 * 1024;
+var GoogleDriveAdapterHttpError = class extends Error {
+  constructor(status, message, retryAfterMs = null) {
+    super(message);
+    this.name = "GoogleDriveAdapterHttpError";
+    this.status = status;
+    this.retryAfterMs = retryAfterMs;
+  }
+};
+function extractEmailDomain(email) {
+  const clean = String(email || "").trim().toLowerCase();
+  const atIdx = clean.lastIndexOf("@");
+  return atIdx > 0 ? clean.slice(atIdx + 1) : "";
+}
+function isConsumerGoogleDomain(domain) {
+  return domain === "gmail.com" || domain === "googlemail.com";
+}
+function parseDriveRetryAfterMs(headerVal, attempt, baseBackoffMs = 300, maxBackoffMs = 15e3) {
+  if (headerVal) {
+    const secs = Number(headerVal.trim());
+    if (Number.isFinite(secs) && secs >= 0) {
+      return Math.min(maxBackoffMs, Math.max(20, Math.round(secs * 1e3)));
+    }
+    const parsedDate = Date.parse(headerVal);
+    if (!Number.isNaN(parsedDate)) {
+      return Math.min(maxBackoffMs, Math.max(20, parsedDate - Date.now()));
+    }
+  }
+  const exp = Math.min(maxBackoffMs, baseBackoffMs * Math.pow(2, attempt));
+  const jitter = Math.floor(Math.random() * Math.max(10, Math.round(exp * 0.25)));
+  return Math.min(maxBackoffMs, Math.max(20, exp + jitter));
+}
+function parseUploadedRangeEnd(rangeHeader) {
+  if (!rangeHeader) return null;
+  const match = rangeHeader.match(/bytes=(\d+)-(\d+)/i);
+  if (!match) return null;
+  const end = Number(match[2]);
+  return Number.isFinite(end) && end >= 0 ? end : null;
+}
+function createGoogleDriveHandoverAdapter(options) {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const chunkSizeBytes = Math.max(
+    256 * 1024,
+    Math.floor((options.chunkSizeBytes ?? DEFAULT_RESUMABLE_CHUNK_BYTES) / (256 * 1024)) * (256 * 1024)
+  );
+  const maxRetries = Math.max(0, Math.min(8, options.maxRetries ?? 4));
+  const baseBackoffMs = Math.max(10, options.baseBackoffMs ?? 250);
+  const maxBackoffMs = Math.max(baseBackoffMs, options.maxBackoffMs ?? 15e3);
+  const nowMs = options.nowMs ?? (() => Date.now());
+  const getOAuthCreds = () => options.getOAuthCreds?.() ?? {
+    googleClientId: (process.env.GOOGLE_OAUTH_CLIENT_ID || "").trim(),
+    googleClientSecret: (process.env.GOOGLE_OAUTH_CLIENT_SECRET || "").trim()
+  };
+  const resolveBoundStoredToken = async (role) => {
+    const dedicatedUid = role === "source" ? `${HANDOVER_SOURCE_TOKEN_UID_PREFIX}${options.migrationId}` : `${HANDOVER_DEST_TOKEN_UID_PREFIX}${options.migrationId}`;
+    const dedicated = await options.tokenStore.getToken({
+      workspaceId: options.workspaceId,
+      uid: dedicatedUid,
+      provider: "google-drive"
+    });
+    if (dedicated) {
+      return { stored: dedicated, storageUid: dedicatedUid };
+    }
+    if (role === "source") {
+      const ownerSpecific = await options.tokenStore.getToken({
+        workspaceId: options.workspaceId,
+        uid: options.sourceOwnerUid,
+        provider: "google-drive"
+      });
+      if (ownerSpecific) {
+        return { stored: ownerSpecific, storageUid: options.sourceOwnerUid };
+      }
+      const shared = await options.tokenStore.getWorkspaceSharedToken({
+        workspaceId: options.workspaceId,
+        provider: "google-drive"
+      });
+      if (shared) {
+        if (options.sourceGoogleAccount && shared.email && shared.email.toLowerCase() !== options.sourceGoogleAccount.toLowerCase()) {
+          throw new GoogleDriveAdapterHttpError(
+            403,
+            `Workspace Drive connection belongs to ${shared.email}, not bound source account ${options.sourceGoogleAccount}.`
+          );
+        }
+        return { stored: shared, storageUid: shared.uid || options.workspaceId };
+      }
+    } else {
+      const destSpecific = await options.tokenStore.getToken({
+        workspaceId: options.workspaceId,
+        uid: options.destinationOwnerUid,
+        provider: "google-drive"
+      });
+      if (destSpecific) {
+        return { stored: destSpecific, storageUid: options.destinationOwnerUid };
+      }
+    }
+    throw new GoogleDriveAdapterHttpError(
+      401,
+      role === "source" ? "Source Google Drive OAuth credential is not bound to this handover migration." : "Destination Google Drive OAuth credential is not bound to this handover migration."
+    );
+  };
+  const getAccessToken = async (role, forceRefresh = false) => {
+    const { stored, storageUid } = await resolveBoundStoredToken(role);
+    const expiresAtMs = stored.accessTokenExpiresAtIso ? Date.parse(stored.accessTokenExpiresAtIso) : 0;
+    const stillValid = !forceRefresh && Boolean(stored.accessToken) && Number.isFinite(expiresAtMs) && expiresAtMs > nowMs() + 6e4;
+    if (stillValid && stored.accessToken) {
+      return { accessToken: stored.accessToken, email: stored.email };
+    }
+    const creds = getOAuthCreds();
+    if (!creds.googleClientId || !creds.googleClientSecret || !stored.refreshToken) {
+      if (stored.accessToken && !forceRefresh) {
+        return { accessToken: stored.accessToken, email: stored.email };
+      }
+      throw new GoogleDriveAdapterHttpError(
+        401,
+        `Google OAuth credentials for ${role} cannot be refreshed. Re-authorize ${role} Google Drive.`
+      );
+    }
+    const refreshBody = new URLSearchParams({
+      client_id: creds.googleClientId,
+      client_secret: creds.googleClientSecret,
+      refresh_token: stored.refreshToken,
+      grant_type: "refresh_token"
+    });
+    const resp = await fetchImpl("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: refreshBody.toString()
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.access_token) {
+      throw new GoogleDriveAdapterHttpError(
+        401,
+        `Google OAuth token refresh failed for ${role} (${data.error || resp.status}). Re-authorize Google Drive.`
+      );
+    }
+    const nextExpiresIso = new Date(
+      nowMs() + Math.max(300, Number(data.expires_in) || 3500) * 1e3
+    ).toISOString();
+    await options.tokenStore.saveToken({
+      workspaceId: options.workspaceId,
+      uid: storageUid,
+      email: stored.email,
+      refreshToken: stored.refreshToken,
+      provider: "google-drive",
+      credentialScope: stored.credentialScope,
+      accessToken: data.access_token,
+      accessTokenExpiresAtIso: nextExpiresIso
+    });
+    return { accessToken: data.access_token, email: stored.email };
+  };
+  const driveFetch = async (role, url, init = {}, opts = {}) => {
+    const includeAuth = opts.includeAuth !== false;
+    let refreshedAfter401 = false;
+    let attempt = 0;
+    while (true) {
+      let tokenHeader = {};
+      if (includeAuth) {
+        const tok = await getAccessToken(role, refreshedAfter401);
+        tokenHeader = { Authorization: `Bearer ${tok.accessToken}` };
+      }
+      const headers = new Headers(init.headers || {});
+      for (const [k, v] of Object.entries(tokenHeader)) {
+        headers.set(k, v);
+      }
+      let resp;
+      try {
+        resp = await fetchImpl(url, { ...init, headers });
+      } catch (netErr) {
+        if (attempt < maxRetries) {
+          const wait = parseDriveRetryAfterMs(null, attempt, baseBackoffMs, maxBackoffMs);
+          attempt += 1;
+          await new Promise((r) => setTimeout(r, wait));
+          continue;
+        }
+        throw new GoogleDriveAdapterHttpError(
+          503,
+          `Google Drive network error: ${redactSecretsForLog(
+            netErr instanceof Error ? netErr.message : String(netErr)
+          )}`
+        );
+      }
+      if (opts.allowStatuses?.includes(resp.status)) {
+        return resp;
+      }
+      if (resp.status === 401 && includeAuth && !refreshedAfter401) {
+        refreshedAfter401 = true;
+        await resp.body?.cancel?.().catch(() => void 0);
+        continue;
+      }
+      if ((resp.status === 429 || resp.status >= 500) && attempt < maxRetries) {
+        const retryAfterMs = parseDriveRetryAfterMs(
+          resp.headers.get("Retry-After"),
+          attempt,
+          baseBackoffMs,
+          maxBackoffMs
+        );
+        await resp.body?.cancel?.().catch(() => void 0);
+        attempt += 1;
+        await new Promise((r) => setTimeout(r, retryAfterMs));
+        continue;
+      }
+      if (!resp.ok) {
+        const errText = await resp.text().catch(() => "");
+        throw new GoogleDriveAdapterHttpError(
+          resp.status,
+          `Google Drive API request failed (${resp.status}): ${redactSecretsForLog(errText).slice(0, 200)}`
+        );
+      }
+      return resp;
+    }
+  };
+  const fetchNodeMeta = async (role, fileId, extraFields = "") => {
+    const baseFields = "id,name,mimeType,size,parents,trashed,md5Checksum,sha256Checksum,ownedByMe,driveId,owners(emailAddress,me),capabilities(canCopy,canShare,canEdit),shortcutDetails(targetId,targetMimeType)";
+    const fields = extraFields ? `${baseFields},${extraFields}` : baseFields;
+    const resp = await driveFetch(
+      role,
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?supportsAllDrives=true&fields=${encodeURIComponent(fields)}`,
+      { method: "GET" },
+      { allowStatuses: [404] }
+    );
+    if (resp.status === 404) return null;
+    return await resp.json();
+  };
+  return {
+    supportsFolderQueueTraversal: true,
+    async verifySharedDriveOrganizer({ sharedDriveId, destinationGoogleAccount }) {
+      const cleanDriveId = String(sharedDriveId || "").trim();
+      const targetEmail = String(destinationGoogleAccount || "").trim().toLowerCase();
+      if (!cleanDriveId) {
+        return { isOrganizer: false, reason: "Shared Drive ID is required for Shared Drive handover verification." };
+      }
+      let tokenRole = "destination";
+      try {
+        await getAccessToken("destination");
+      } catch {
+        tokenRole = "source";
+      }
+      const driveResp = await driveFetch(
+        tokenRole,
+        `https://www.googleapis.com/drive/v3/drives/${encodeURIComponent(cleanDriveId)}?fields=${encodeURIComponent("id,name,capabilities")}`,
+        { method: "GET" },
+        { allowStatuses: [403, 404] }
+      );
+      if (driveResp.status === 404) {
+        return { isOrganizer: false, reason: "Shared Drive was not found or destination account lacks visibility." };
+      }
+      if (driveResp.status === 403) {
+        return { isOrganizer: false, reason: "Destination Google account does not have permission on this Shared Drive." };
+      }
+      let pageToken = null;
+      const seenPages = /* @__PURE__ */ new Set();
+      do {
+        const qp = new URLSearchParams({
+          supportsAllDrives: "true",
+          pageSize: "100",
+          fields: "nextPageToken,permissions(id,type,role,emailAddress,deleted)"
+        });
+        if (pageToken) qp.set("pageToken", pageToken);
+        const permResp = await driveFetch(
+          tokenRole,
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanDriveId)}/permissions?${qp.toString()}`,
+          { method: "GET" },
+          { allowStatuses: [403] }
+        );
+        if (permResp.status === 403) {
+          return {
+            isOrganizer: false,
+            reason: "Destination Google account lacks Organizer permission to inspect Shared Drive members."
+          };
+        }
+        const permJson = await permResp.json();
+        const match = (permJson.permissions || []).find(
+          (p) => !p.deleted && p.role === "organizer" && Boolean(p.emailAddress) && (!targetEmail || p.emailAddress.toLowerCase() === targetEmail)
+        );
+        if (match) {
+          return { isOrganizer: true };
+        }
+        pageToken = permJson.nextPageToken || null;
+        if (pageToken) {
+          if (seenPages.has(pageToken)) break;
+          seenPages.add(pageToken);
+        }
+      } while (pageToken);
+      return {
+        isOrganizer: false,
+        reason: targetEmail ? `Account ${targetEmail} does not hold Organizer role on Shared Drive ${cleanDriveId}.` : `No active Organizer permission found for destination account on Shared Drive ${cleanDriveId}.`
+      };
+    },
+    async listInventoryPage({ sourceRootFolderId, folderId, cursor }) {
+      const targetFolderId = String(folderId || sourceRootFolderId || "").trim();
+      const discovered = [];
+      if (targetFolderId === sourceRootFolderId && !cursor) {
+        const rootMeta = await fetchNodeMeta("source", sourceRootFolderId);
+        if (rootMeta && !rootMeta.trashed) {
+          const rootOwnerEmail = rootMeta.owners?.find((o) => Boolean(o.emailAddress))?.emailAddress ?? null;
+          discovered.push({
+            sourceDriveId: rootMeta.id,
+            sourceParentId: null,
+            sourceName: rootMeta.name || "Veylo CRM",
+            itemKind: "folder",
+            mimeType: rootMeta.mimeType || DRIVE_FOLDER_MIME,
+            sizeBytes: 0,
+            ownedByMe: Boolean(rootMeta.ownedByMe),
+            canCopy: true,
+            driveOwnerEmail: rootOwnerEmail,
+            ownershipTransferEligible: false
+          });
+        }
+      }
+      const qp = new URLSearchParams({
+        q: `'${targetFolderId.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}' in parents and trashed = false`,
+        supportsAllDrives: "true",
+        includeItemsFromAllDrives: "true",
+        pageSize: "100",
+        fields: "nextPageToken,files(id,name,mimeType,size,parents,md5Checksum,sha256Checksum,ownedByMe,driveId,owners(emailAddress,me),capabilities(canCopy,canShare,canEdit),shortcutDetails(targetId,targetMimeType))"
+      });
+      if (cursor) qp.set("pageToken", cursor);
+      const listResp = await driveFetch(
+        "source",
+        `https://www.googleapis.com/drive/v3/files?${qp.toString()}`,
+        { method: "GET" },
+        { allowStatuses: [403, 404] }
+      );
+      if (listResp.status === 403 || listResp.status === 404) {
+        discovered.push({
+          sourceDriveId: targetFolderId,
+          sourceParentId: null,
+          sourceName: targetFolderId,
+          itemKind: "folder",
+          mimeType: DRIVE_FOLDER_MIME,
+          sizeBytes: 0,
+          canCopy: false,
+          skipReason: listResp.status === 403 ? "SOURCE_FOLDER_PERMISSION_DENIED" : "SOURCE_FOLDER_NOT_FOUND"
+        });
+        return { items: discovered, nextCursor: null };
+      }
+      const data = await listResp.json();
+      const sourceDomain = extractEmailDomain(options.sourceGoogleAccount);
+      const destDomain = extractEmailDomain(options.destinationGoogleAccount);
+      for (const node of data.files || []) {
+        if (!node || !node.id || node.trashed) continue;
+        const mime = node.mimeType || "application/octet-stream";
+        const isShortcut = mime === "application/vnd.google-apps.shortcut";
+        const isFolder = mime === DRIVE_FOLDER_MIME;
+        const ownerEmail = node.owners?.find((o) => o.emailAddress)?.emailAddress ?? null;
+        const ownedByMe = Boolean(node.ownedByMe);
+        const canCopy = node.capabilities?.canCopy !== false;
+        const parentId = Array.isArray(node.parents) && node.parents.includes(targetFolderId) ? targetFolderId : node.parents?.[0] ?? targetFolderId;
+        let skipReason = null;
+        if (isShortcut) {
+          skipReason = "SHORTCUT_NOT_COPIED_TARGET_PRESERVED";
+        } else if (!isFolder && !canCopy) {
+          skipReason = "DRIVE_CAPABILITY_CAN_COPY_FALSE";
+        }
+        let ownershipTransferEligible = false;
+        if (!isFolder && !isShortcut && !skipReason && ownedByMe) {
+          if (options.driveType === "shared_drive") {
+            ownershipTransferEligible = false;
+          } else if (options.driveType === "my_drive_workspace") {
+            ownershipTransferEligible = Boolean(sourceDomain && destDomain) && sourceDomain === destDomain && !isConsumerGoogleDomain(sourceDomain);
+          } else if (options.driveType === "my_drive_personal") {
+            ownershipTransferEligible = true;
+          }
+        }
+        discovered.push({
+          sourceDriveId: node.id,
+          sourceParentId: parentId,
+          sourceName: node.name || node.id,
+          itemKind: isFolder ? "folder" : "file",
+          mimeType: mime,
+          sizeBytes: Math.max(0, Number(node.size || 0) || 0),
+          sourceSha256: node.sha256Checksum ?? null,
+          md5Checksum: node.md5Checksum ?? null,
+          isShortcut,
+          shortcutTargetId: node.shortcutDetails?.targetId ?? null,
+          ownedByMe,
+          canCopy,
+          driveOwnerEmail: ownerEmail,
+          ownershipTransferEligible,
+          skipReason
+        });
+      }
+      return {
+        items: discovered,
+        nextCursor: data.nextPageToken || null
+      };
+    },
+    async requestAndVerifyOwnershipTransfer({ item, destinationGoogleAccount }) {
+      const targetEmail = String(destinationGoogleAccount || "").trim().toLowerCase();
+      if (!targetEmail) {
+        return {
+          requested: false,
+          accepted: false,
+          reason: "Destination Google email address is required for ownership transfer."
+        };
+      }
+      if (item.itemKind === "folder") {
+        return {
+          requested: false,
+          accepted: false,
+          reason: "Folder hierarchies cannot rely on direct consumer ownership transfer; recreate on destination."
+        };
+      }
+      if (options.driveType === "shared_drive") {
+        return {
+          requested: false,
+          accepted: false,
+          reason: "Shared Drive files are organization-owned; individual file owner transfer is invalid."
+        };
+      }
+      const sourceDomain = extractEmailDomain(options.sourceGoogleAccount);
+      const destDomain = extractEmailDomain(targetEmail);
+      const sameWorkspaceDomain = options.driveType === "my_drive_workspace" && Boolean(sourceDomain && destDomain && sourceDomain === destDomain && !isConsumerGoogleDomain(sourceDomain));
+      const qp = new URLSearchParams({ supportsAllDrives: "true" });
+      const permBody = {
+        type: "user",
+        emailAddress: targetEmail,
+        role: sameWorkspaceDomain ? "owner" : "writer"
+      };
+      if (sameWorkspaceDomain) {
+        qp.set("transferOwnership", "true");
+      } else {
+        qp.set("transferOwnership", "false");
+        permBody.pendingOwner = true;
+      }
+      const createPermResp = await driveFetch(
+        "source",
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(item.sourceDriveId)}/permissions?${qp.toString()}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(permBody)
+        },
+        { allowStatuses: [400, 403, 404] }
+      );
+      if (createPermResp.status === 400 || createPermResp.status === 403) {
+        const msg = await createPermResp.text().catch(() => "");
+        return {
+          requested: true,
+          accepted: false,
+          reason: `Google Drive ownership transfer restricted (${createPermResp.status}): ${redactSecretsForLog(msg).slice(0, 140)}`
+        };
+      }
+      if (createPermResp.status === 404) {
+        throw new GoogleDriveAdapterHttpError(404, "Source file was not found during ownership transfer.");
+      }
+      const destCheck = await fetchNodeMeta("destination", item.sourceDriveId).catch(() => null);
+      const isNowOwner = Boolean(
+        destCheck && !destCheck.trashed && (destCheck.ownedByMe || destCheck.owners?.some(
+          (o) => Boolean(o.emailAddress) && o.emailAddress.toLowerCase() === targetEmail
+        ))
+      );
+      if (!isNowOwner) {
+        return {
+          requested: true,
+          accepted: false,
+          reason: sameWorkspaceDomain ? "Destination account did not confirm ownership yet." : "Consumer My Drive requires explicit pendingOwner acceptance; falling back to verified stream copy."
+        };
+      }
+      return { requested: true, accepted: true };
+    },
+    async streamCopyItem({ item, destinationParentId }) {
+      const targetName = item.sourceName && item.sourceName.trim() || item.sourceDriveId;
+      if (item.itemKind === "folder") {
+        const body = {
+          name: targetName,
+          mimeType: DRIVE_FOLDER_MIME,
+          appProperties: {
+            veyloWorkspaceId: options.workspaceId,
+            veyloHandoverSourceId: item.sourceDriveId,
+            veyloHandoverMigrationId: options.migrationId
+          }
+        };
+        if (destinationParentId) {
+          body.parents = [destinationParentId];
+        }
+        const resp = await driveFetch(
+          "destination",
+          `https://www.googleapis.com/drive/v3/files?supportsAllDrives=true&fields=${encodeURIComponent("id,name,mimeType,parents")}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body)
+          }
+        );
+        const created = await resp.json();
+        if (!created?.id) {
+          throw new GoogleDriveAdapterHttpError(502, "Google Drive folder creation did not return a folder ID.");
+        }
+        return { destinationDriveId: created.id, destinationSha256: null };
+      }
+      if (item.mimeType.startsWith("application/vnd.google-apps.")) {
+        if (options.destinationGoogleAccount) {
+          await driveFetch(
+            "source",
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(item.sourceDriveId)}/permissions?supportsAllDrives=true`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                type: "user",
+                role: "reader",
+                emailAddress: options.destinationGoogleAccount
+              })
+            },
+            { allowStatuses: [400, 403] }
+          );
+        }
+        const copyBody = {
+          name: targetName,
+          ...destinationParentId ? { parents: [destinationParentId] } : {},
+          appProperties: {
+            veyloWorkspaceId: options.workspaceId,
+            veyloHandoverSourceId: item.sourceDriveId
+          }
+        };
+        const copyResp = await driveFetch(
+          "destination",
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(item.sourceDriveId)}/copy?supportsAllDrives=true&fields=${encodeURIComponent("id,name,mimeType,parents")}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(copyBody)
+          }
+        );
+        const copied = await copyResp.json();
+        if (!copied?.id) {
+          throw new GoogleDriveAdapterHttpError(502, "Google Drive native copy did not return a file ID.");
+        }
+        return { destinationDriveId: copied.id, destinationSha256: null };
+      }
+      let sessionUri = item.resumableSessionUri || null;
+      let resumeOffset = 0;
+      if (sessionUri) {
+        const probeResp = await fetchImpl(sessionUri, {
+          method: "PUT",
+          headers: {
+            "Content-Range": `bytes */${item.sizeBytes > 0 ? item.sizeBytes : "*"}`,
+            "Content-Length": "0"
+          }
+        });
+        if (probeResp.status === 200 || probeResp.status === 201) {
+          const doneMeta = await probeResp.json().catch(() => ({}));
+          if (doneMeta.id) {
+            return {
+              destinationDriveId: doneMeta.id,
+              destinationSha256: doneMeta.sha256Checksum ?? item.destinationSha256 ?? null
+            };
+          }
+        } else if (probeResp.status === 308) {
+          const endByte = parseUploadedRangeEnd(probeResp.headers.get("Range"));
+          resumeOffset = endByte !== null ? endByte + 1 : 0;
+        } else {
+          sessionUri = null;
+          resumeOffset = 0;
+        }
+      }
+      if (!sessionUri) {
+        const initBody = {
+          name: targetName,
+          mimeType: item.mimeType || "application/octet-stream",
+          ...destinationParentId ? { parents: [destinationParentId] } : {},
+          appProperties: {
+            veyloWorkspaceId: options.workspaceId,
+            veyloHandoverSourceId: item.sourceDriveId,
+            veyloHandoverMigrationId: options.migrationId
+          }
+        };
+        const initResp = await driveFetch(
+          "destination",
+          `https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=${encodeURIComponent("id,name,mimeType,size,parents,md5Checksum,sha256Checksum")}`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json; charset=UTF-8",
+              "X-Upload-Content-Type": item.mimeType || "application/octet-stream",
+              ...item.sizeBytes > 0 ? { "X-Upload-Content-Length": String(item.sizeBytes) } : {}
+            },
+            body: JSON.stringify(initBody)
+          }
+        );
+        sessionUri = initResp.headers.get("Location");
+        if (!sessionUri) {
+          const directJson = await initResp.json().catch(() => ({}));
+          if (directJson.id) {
+            return {
+              destinationDriveId: directJson.id,
+              destinationSha256: directJson.sha256Checksum ?? null
+            };
+          }
+          throw new GoogleDriveAdapterHttpError(502, "Google Drive resumable initiation did not return a Location URI.");
+        }
+        await options.onResumableSessionUpdated?.({
+          migrationId: options.migrationId,
+          sourceDriveId: item.sourceDriveId,
+          resumableSessionUri: sessionUri,
+          bytesTransferred: resumeOffset
+        });
+      }
+      const srcHeaders = {};
+      if (resumeOffset > 0) {
+        srcHeaders.Range = `bytes=${resumeOffset}-`;
+      }
+      const srcResp = await driveFetch(
+        "source",
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(item.sourceDriveId)}?alt=media&supportsAllDrives=true`,
+        { method: "GET", headers: srcHeaders }
+      );
+      if (item.sizeBytes === 0 && !srcResp.body) {
+        const emptyPut = await driveFetch(
+          "destination",
+          sessionUri,
+          {
+            method: "PUT",
+            headers: { "Content-Range": "bytes */0", "Content-Length": "0" }
+          },
+          { includeAuth: false }
+        );
+        const done = await emptyPut.json();
+        return {
+          destinationDriveId: done.id,
+          destinationSha256: done.sha256Checksum ?? crypto36.createHash("sha256").digest("hex")
+        };
+      }
+      const shaHasher = resumeOffset === 0 ? crypto36.createHash("sha256") : null;
+      const declaredTotalSize = item.sizeBytes > 0 ? item.sizeBytes : Number(srcResp.headers.get("Content-Length") || 0) + resumeOffset;
+      let sentOffset = resumeOffset;
+      let finalMeta = null;
+      let pendingBuf = Buffer.alloc(0);
+      const uploadChunk = async (chunk, start, isFinalUnknownTotal) => {
+        const end = start + chunk.length - 1;
+        const totalStr = declaredTotalSize > 0 ? String(declaredTotalSize) : isFinalUnknownTotal ? String(start + chunk.length) : "*";
+        const contentRange = chunk.length === 0 ? `bytes */${totalStr}` : `bytes ${start}-${end}/${totalStr}`;
+        const putResp = await driveFetch(
+          "destination",
+          sessionUri,
+          {
+            method: "PUT",
+            headers: {
+              "Content-Type": item.mimeType || "application/octet-stream",
+              "Content-Length": String(chunk.length),
+              "Content-Range": contentRange
+            },
+            body: new Uint8Array(chunk)
+          },
+          { includeAuth: false, allowStatuses: [308] }
+        );
+        if (putResp.status === 308) {
+          const ackEnd = parseUploadedRangeEnd(putResp.headers.get("Range"));
+          const nextOffset = ackEnd !== null ? ackEnd + 1 : end + 1;
+          await options.onResumableSessionUpdated?.({
+            migrationId: options.migrationId,
+            sourceDriveId: item.sourceDriveId,
+            resumableSessionUri: sessionUri,
+            bytesTransferred: nextOffset
+          });
+          return null;
+        }
+        const meta = await putResp.json().catch(() => ({}));
+        return meta;
+      };
+      if (srcResp.body) {
+        const reader = srcResp.body.getReader();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (value && value.byteLength > 0) {
+            const part = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+            shaHasher?.update(part);
+            pendingBuf = pendingBuf.length === 0 ? part : Buffer.concat([pendingBuf, part]);
+          }
+          while (pendingBuf.length >= chunkSizeBytes) {
+            const slice = pendingBuf.subarray(0, chunkSizeBytes);
+            pendingBuf = pendingBuf.subarray(chunkSizeBytes);
+            const maybeDone = await uploadChunk(slice, sentOffset, false);
+            sentOffset += slice.length;
+            if (maybeDone?.id) finalMeta = maybeDone;
+          }
+          if (done) {
+            if (pendingBuf.length > 0 || sentOffset === 0) {
+              const maybeDone = await uploadChunk(pendingBuf, sentOffset, true);
+              sentOffset += pendingBuf.length;
+              pendingBuf = Buffer.alloc(0);
+              if (maybeDone?.id) finalMeta = maybeDone;
+            }
+            break;
+          }
+        }
+      } else {
+        const fullBuf = Buffer.from(await srcResp.arrayBuffer());
+        shaHasher?.update(fullBuf);
+        finalMeta = await uploadChunk(fullBuf, sentOffset, true);
+        sentOffset += fullBuf.length;
+      }
+      if (!finalMeta?.id) {
+        throw new GoogleDriveAdapterHttpError(502, "Resumable upload finished without destination file ID.");
+      }
+      const computedSha = shaHasher ? shaHasher.digest("hex") : null;
+      await options.onResumableSessionUpdated?.({
+        migrationId: options.migrationId,
+        sourceDriveId: item.sourceDriveId,
+        resumableSessionUri: null,
+        bytesTransferred: sentOffset,
+        sourceSha256: item.sourceSha256 ?? computedSha
+      });
+      return {
+        destinationDriveId: finalMeta.id,
+        destinationSha256: finalMeta.sha256Checksum ?? computedSha,
+        sourceSha256: item.sourceSha256 ?? computedSha
+      };
+    },
+    async verifyItemIntegrity({ item }) {
+      const destId = item.destinationDriveId;
+      if (!destId) {
+        return { ok: false, reason: "Missing destination Drive ID." };
+      }
+      const destMeta = await fetchNodeMeta("destination", destId);
+      if (!destMeta || destMeta.trashed) {
+        return { ok: false, reason: `Destination Drive item ${destId} is missing or trashed.` };
+      }
+      if (item.destinationParentId && Array.isArray(destMeta.parents)) {
+        if (!destMeta.parents.includes(item.destinationParentId)) {
+          return {
+            ok: false,
+            reason: `Destination parent mismatch for ${destId}: expected ${item.destinationParentId}, got ${destMeta.parents.join(",") || "none"}.`
+          };
+        }
+      }
+      if (item.itemKind === "folder") {
+        if (destMeta.mimeType !== DRIVE_FOLDER_MIME) {
+          return { ok: false, reason: `Destination folder ${destId} has unexpected MIME ${destMeta.mimeType}.` };
+        }
+        return { ok: true };
+      }
+      if (item.mimeType.startsWith("application/vnd.google-apps.")) {
+        if (destMeta.mimeType !== item.mimeType) {
+          return {
+            ok: false,
+            reason: `Google-native MIME mismatch for ${destId}: expected ${item.mimeType}, got ${destMeta.mimeType}.`
+          };
+        }
+        return { ok: true };
+      }
+      const destSize = destMeta.size !== void 0 ? Number(destMeta.size) : null;
+      if (destSize !== null && item.sizeBytes > 0 && destSize !== item.sizeBytes) {
+        return {
+          ok: false,
+          reason: `Size mismatch on ${destId}: source=${item.sizeBytes} bytes, destination=${destSize} bytes.`
+        };
+      }
+      if (item.sourceSha256 && destMeta.sha256Checksum && item.sourceSha256.toLowerCase() !== destMeta.sha256Checksum.toLowerCase()) {
+        return {
+          ok: false,
+          reason: `SHA-256 mismatch on ${destId}: expected ${item.sourceSha256}, got ${destMeta.sha256Checksum}.`
+        };
+      }
+      if (item.md5Checksum && destMeta.md5Checksum && item.md5Checksum.toLowerCase() !== destMeta.md5Checksum.toLowerCase()) {
+        return {
+          ok: false,
+          reason: `MD5 checksum mismatch on ${destId}: expected ${item.md5Checksum}, got ${destMeta.md5Checksum}.`
+        };
+      }
+      const isParquet = item.sourceName.toLowerCase().endsWith(".parquet") || item.mimeType === "application/vnd.apache.parquet";
+      const needsStreamRead = isParquet || Boolean(item.sourceSha256) && !destMeta.sha256Checksum;
+      if (needsStreamRead) {
+        if (isParquet && item.sizeBytes > PARQUET_VERIFY_MAX_BYTES) {
+          return {
+            ok: false,
+            reason: `Parquet snapshot ${destId} exceeds max verification buffer (${PARQUET_VERIFY_MAX_BYTES} bytes).`
+          };
+        }
+        const dlResp = await driveFetch(
+          "destination",
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(destId)}?alt=media&supportsAllDrives=true`,
+          { method: "GET" }
+        );
+        const destHash = crypto36.createHash("sha256");
+        const parquetChunks = [];
+        let streamedBytes = 0;
+        if (dlResp.body) {
+          const reader = dlResp.body.getReader();
+          while (true) {
+            const { done, value } = await reader.read();
+            if (value && value.byteLength > 0) {
+              const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+              destHash.update(buf);
+              streamedBytes += buf.length;
+              if (isParquet) {
+                if (streamedBytes > PARQUET_VERIFY_MAX_BYTES) {
+                  return {
+                    ok: false,
+                    reason: `Parquet stream exceeded ${PARQUET_VERIFY_MAX_BYTES} bytes limit.`
+                  };
+                }
+                parquetChunks.push(buf);
+              }
+            }
+            if (done) break;
+          }
+        } else {
+          const buf = Buffer.from(await dlResp.arrayBuffer());
+          destHash.update(buf);
+          streamedBytes = buf.length;
+          if (isParquet) parquetChunks.push(buf);
+        }
+        const actualSha256 = destHash.digest("hex");
+        if (item.sourceSha256 && actualSha256 !== item.sourceSha256.toLowerCase()) {
+          return {
+            ok: false,
+            reason: `Streamed destination SHA-256 mismatch on ${destId}: expected ${item.sourceSha256}, got ${actualSha256}.`
+          };
+        }
+        if (isParquet) {
+          const parquetBuf = Buffer.concat(parquetChunks);
+          try {
+            readParquetTable(parquetBuf);
+          } catch (parquetErr) {
+            return {
+              ok: false,
+              reason: `Parquet/ZSTD verification failed on ${destId}: ${parquetErr instanceof Error ? parquetErr.message : String(parquetErr)}`
+            };
+          }
+        }
+      }
+      return { ok: true };
+    }
+  };
+}
+
+// src/lib/staffDepartureDriveService.ts
+import crypto37 from "node:crypto";
+var StaffDepartureError = class extends WorkspaceLifecycleError {
+  constructor(status, code, message) {
+    super(status, code, message);
+    this.name = "StaffDepartureError";
+  }
+};
+async function defaultMemberDriveInspector(executor, params) {
+  let connRow;
+  let folderRow;
+  let fileRows = [];
+  try {
+    const [connRes, folderRes, filesRes] = await Promise.all([
+      executor.query(
+        `SELECT connection_status, google_account_id, root_folder_id
+         FROM workspace_drive_connections
+         WHERE workspace_id = $1
+         LIMIT 1`,
+        [params.workspaceId]
+      ),
+      executor.query(
+        `SELECT member_root_folder_id, crm_folder_id, imports_folder_id,
+                attachments_folder_id, exports_folder_id, documents_folder_id,
+                other_collections_folder_id, provision_status, access_status
+         FROM workspace_member_drive_folders
+         WHERE workspace_id = $1 AND user_id = $2
+         LIMIT 1`,
+        [params.workspaceId, params.departingStaffUid]
+      ),
+      executor.query(
+        `SELECT drive_file_id, original_filename, is_shared
+         FROM workspace_drive_files
+         WHERE workspace_id = $1 AND owner_uid = $2
+         ORDER BY created_at ASC`,
+        [params.workspaceId, params.departingStaffUid]
+      )
+    ]);
+    connRow = connRes.rows[0];
+    folderRow = folderRes.rows[0];
+    fileRows = filesRes.rows;
+  } catch (err) {
+    const errCode = err && typeof err === "object" && "code" in err ? String(err.code || "") : "DB_ERROR";
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    console.error("[staff-departure] Member Drive inspection DB query failed:", {
+      workspaceId: params.workspaceId,
+      departingStaffUid: params.departingStaffUid,
+      code: errCode,
+      message: rawMsg.replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]").slice(0, 200)
+    });
+    throw new StaffDepartureError(
+      503,
+      "MEMBER_DRIVE_INSPECTION_FAILED",
+      "Unable to inspect the departing member's Google Drive folder metadata in PostgreSQL. Aborting instead of assuming no handover is required."
+    );
+  }
+  const connStatus = connRow ? String(connRow.connection_status || "").trim().toLowerCase() : "";
+  const memberFolderId = folderRow?.member_root_folder_id ? String(folderRow.member_root_folder_id) : null;
+  const files = fileRows.map((row) => {
+    const isShared = Boolean(row.is_shared);
+    return {
+      driveId: String(row.drive_file_id || ""),
+      name: String(row.original_filename || ""),
+      ownerCategory: isShared ? "company_or_shared" : "employee_owned",
+      requiresHandover: !isShared
+    };
+  });
+  const employeeOwnedFiles = files.filter((f) => f.ownerCategory === "employee_owned").length;
+  const companyOrSharedFiles = files.length - employeeOwnedFiles;
+  const hasActiveDrive = Boolean(connRow && connStatus && connStatus !== "disconnected");
+  const handoverRequired = employeeOwnedFiles > 0 || hasActiveDrive && Boolean(memberFolderId);
+  return {
+    memberFolderId,
+    driveType: hasActiveDrive ? "unknown" : "unknown",
+    totalFiles: files.length,
+    employeeOwnedFiles,
+    companyOrSharedFiles,
+    handoverRequired,
+    files
+  };
+}
+function normalizeRevokeOutcome(raw) {
+  if (!raw) {
+    return {
+      firestoreSynced: true,
+      claimsUpdated: true,
+      tokensRevoked: true
+    };
+  }
+  const firestoreSynced = raw.firestoreSynced ?? true;
+  const claimsUpdated = raw.claimsUpdated ?? true;
+  const tokensRevoked = raw.tokensRevoked ?? true;
+  if (!raw.notConfigured && (!firestoreSynced || !tokensRevoked)) {
+    throw new ExternalAuthoritySyncError(
+      !firestoreSynced ? "FIRESTORE_REVOCATION_FAILED" : "FIREBASE_TOKEN_REVOCATION_FAILED",
+      "External Firestore/Firebase revocation did not complete cleanly.",
+      {
+        firestoreSynced,
+        claimsUpdated,
+        tokensRevoked,
+        failedStep: !firestoreSynced ? "firestore_sync" : "revoke_refresh_tokens"
+      }
+    );
+  }
+  return {
+    firestoreSynced,
+    claimsUpdated,
+    tokensRevoked,
+    ...raw.notConfigured ? { notConfigured: true } : {}
+  };
+}
+function createStaffDepartureDriveService(executor, deps) {
+  const lifecycle = createWorkspaceLifecycleService(executor);
+  const driveHandover = createDriveHandoverService(executor);
+  const outbox = deps?.outboxService ?? createWorkspaceAuthorityOutboxService(executor);
+  return {
+    /**
+     * Revokes a departing Company Staff member's workspace access cleanly across PostgreSQL,
+     * durable retry outbox, Firestore, and Firebase Auth refresh tokens while preserving:
+     * - Company Admin ownership
+     * - Workspace ID, subscription, seat limit & billing history
+     * - All other Staff members' access
+     * - All company CRM records & historical audit events
+     * - The departing user's personal account UID & personal data
+     * Strictly idempotent: repeated or concurrent calls never double-release seats or duplicate migrations.
+     */
+    async processStaffDeparture(input) {
+      const { workspaceId, callerUid, departingStaffUid } = input;
+      await lifecycle.assertActiveMember(workspaceId, callerUid, { requireAdmin: true });
+      const ws = await lifecycle.getWorkspace(workspaceId);
+      if (!ws) {
+        throw new StaffDepartureError(404, "WORKSPACE_NOT_FOUND", "Workspace not found.");
+      }
+      if (departingStaffUid === ws.companyAdminUid || departingStaffUid === callerUid) {
+        throw new StaffDepartureError(
+          409,
+          "CANNOT_REVOKE_COMPANY_ADMIN",
+          "Transfer Company Admin ownership before removing the Company Admin."
+        );
+      }
+      const targetMem = await lifecycle.getMembership(workspaceId, departingStaffUid);
+      if (!targetMem) {
+        throw new StaffDepartureError(
+          404,
+          "MEMBER_NOT_FOUND",
+          "Staff member does not belong to this workspace."
+        );
+      }
+      if (targetMem.role === "company_admin") {
+        throw new StaffDepartureError(
+          409,
+          "CANNOT_REVOKE_COMPANY_ADMIN",
+          "Transfer Company Admin ownership before removing the Company Admin."
+        );
+      }
+      const inspector = input.memberDriveInspector ?? ((params) => defaultMemberDriveInspector(executor, params));
+      const driveInspection = await inspector({ workspaceId, departingStaffUid });
+      const lockOutcome = await runAdvisoryLockTransaction(
+        executor,
+        `ws_staff_depart:${workspaceId}:${departingStaffUid}`,
+        async (tx) => {
+          const currentMemRes = await tx.query(
+            `SELECT * FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2`,
+            [workspaceId, departingStaffUid]
+          );
+          const currentMem = currentMemRes.rows[0];
+          if (!currentMem) {
+            throw new StaffDepartureError(
+              404,
+              "MEMBER_NOT_FOUND",
+              "Staff member does not belong to this workspace."
+            );
+          }
+          if (String(currentMem.role) === "company_admin") {
+            throw new StaffDepartureError(
+              409,
+              "CANNOT_REVOKE_COMPANY_ADMIN",
+              "Transfer Company Admin ownership before removing the Company Admin."
+            );
+          }
+          const currentStatus = String(currentMem.status);
+          const wasActive = currentStatus === "active";
+          const alreadyRevoked = currentStatus === "revoked";
+          const existingDepRes = await tx.query(
+            `SELECT * FROM workspace_staff_departures
+             WHERE workspace_id = $1 AND departing_staff_uid = $2
+             ORDER BY created_at DESC
+             LIMIT 1`,
+            [workspaceId, departingStaffUid]
+          );
+          const existingDep = existingDepRes.rows[0];
+          const updatedMemRes = await tx.query(
+            `UPDATE workspace_memberships
+             SET status = 'revoked',
+                 revoked_at = COALESCE(revoked_at, NOW()),
+                 revoked_by_uid = COALESCE(revoked_by_uid, $3),
+                 updated_at = NOW()
+             WHERE workspace_id = $1 AND user_id = $2
+             RETURNING *`,
+            [workspaceId, departingStaffUid, callerUid]
+          );
+          await tx.query(
+            `UPDATE workspace_accounts
+             SET active_workspace_id = CASE WHEN active_workspace_id = $2 THEN NULL ELSE active_workspace_id END,
+                 updated_at = NOW()
+             WHERE uid = $1`,
+            [departingStaffUid, workspaceId]
+          );
+          if (alreadyRevoked && existingDep) {
+            const existingDepId = String(existingDep.id);
+            const existingSyncStatus = String(existingDep.sync_status);
+            let outboxId = existingDep.outbox_id ? String(existingDep.outbox_id) : null;
+            if (existingSyncStatus !== "completed") {
+              const outboxItem2 = await enqueueAuthorityOutboxInTx(tx, {
+                operationType: "staff_departure_revoke",
+                workspaceId,
+                entityId: existingDepId,
+                actorUid: callerUid,
+                targetUid: departingStaffUid,
+                payload: {
+                  departureId: existingDepId,
+                  workspaceId,
+                  departingStaffUid,
+                  reason: (input.reason || "").slice(0, 120)
+                }
+              });
+              outboxId = outboxItem2.id;
+            }
+            return {
+              revokedRow: updatedMemRes.rows[0],
+              seatReleased: false,
+              idempotentReplay: true,
+              departureId: existingDepId,
+              outboxId,
+              existingHandoverMigrationId: existingDep.handover_migration_id ? String(existingDep.handover_migration_id) : null,
+              needsExternalSync: existingSyncStatus !== "completed",
+              syncStatus: existingSyncStatus
+            };
+          }
+          const departureId = `dep_${Date.now()}_${crypto37.randomBytes(6).toString("hex")}`;
+          const outboxItem = await enqueueAuthorityOutboxInTx(tx, {
+            operationType: "staff_departure_revoke",
+            workspaceId,
+            entityId: departureId,
+            actorUid: callerUid,
+            targetUid: departingStaffUid,
+            payload: {
+              departureId,
+              workspaceId,
+              departingStaffUid,
+              reason: (input.reason || "").slice(0, 120)
+            }
+          });
+          const seatReleased = wasActive;
+          await tx.query(
+            `INSERT INTO workspace_staff_departures (
+               id, workspace_id, departing_staff_uid, actor_uid, reason,
+               seat_released, pg_revoked, sync_status, outbox_id
+             ) VALUES ($1, $2, $3, $4, $5, $6, TRUE, 'sync_pending', $7)`,
+            [
+              departureId,
+              workspaceId,
+              departingStaffUid,
+              callerUid,
+              (input.reason || "").slice(0, 120) || null,
+              seatReleased,
+              outboxItem.id
+            ]
+          );
+          await recordOwnershipAuditEvent(tx, {
+            workspaceId,
+            actorUid: callerUid,
+            previousAdminUid: ws.companyAdminUid,
+            newAdminUid: ws.companyAdminUid,
+            operation: "staff_departed_revoked",
+            result: "succeeded",
+            details: {
+              departureId,
+              departingStaffUid,
+              seatReleased,
+              employeeOwnedFiles: driveInspection.employeeOwnedFiles,
+              companyOrSharedFiles: driveInspection.companyOrSharedFiles,
+              handoverRequired: driveInspection.handoverRequired,
+              reason: (input.reason || "").slice(0, 120)
+            }
+          });
+          return {
+            revokedRow: updatedMemRes.rows[0],
+            seatReleased,
+            idempotentReplay: false,
+            departureId,
+            outboxId: outboxItem.id,
+            existingHandoverMigrationId: null,
+            needsExternalSync: true,
+            syncStatus: "sync_pending"
+          };
+        }
+      );
+      if (!lockOutcome.acquired || !lockOutcome.result) {
+        throw new StaffDepartureError(
+          409,
+          "DEPARTURE_IN_PROGRESS",
+          "Staff departure revocation is already in progress. Please retry."
+        );
+      }
+      const txRes = lockOutcome.result;
+      let departureSyncStatus = txRes.syncStatus;
+      if (txRes.needsExternalSync && txRes.outboxId) {
+        if (input.externalRevokeFn) {
+          const revokeAdapter = input.externalRevokeFn;
+          await outbox.processOutboxItem(
+            txRes.outboxId,
+            {
+              revokeStaffExternal: async (p) => normalizeRevokeOutcome(await revokeAdapter(p))
+            },
+            { forceIgnoreNextRetryAt: true }
+          );
+        } else if (input.useRegisteredOutboxHandler ?? Boolean(deps?.outboxService)) {
+          await outbox.processOutboxItem(txRes.outboxId, void 0, {
+            forceIgnoreNextRetryAt: true
+          });
+        } else {
+          await outbox.processOutboxItem(
+            txRes.outboxId,
+            {
+              revokeStaffExternal: async () => ({
+                firestoreSynced: false,
+                claimsUpdated: false,
+                tokensRevoked: false,
+                notConfigured: true
+              })
+            },
+            { forceIgnoreNextRetryAt: true }
+          );
+        }
+        const refreshedDep = await executor.query(
+          `SELECT sync_status FROM workspace_staff_departures WHERE id = $1`,
+          [txRes.departureId]
+        );
+        if (refreshedDep.rows[0]?.sync_status) {
+          departureSyncStatus = String(refreshedDep.rows[0].sync_status);
+        }
+      }
+      let handoverMigration = null;
+      if (txRes.existingHandoverMigrationId) {
+        const existingMig = await driveHandover.getMigration({
+          workspaceId,
+          callerUid,
+          migrationId: txRes.existingHandoverMigrationId
+        }).catch(() => null);
+        handoverMigration = existingMig?.migration ?? null;
+      } else if (input.startDriveHandover !== false && driveInspection.handoverRequired) {
+        const existingActive = await executor.query(
+          `SELECT id FROM workspace_drive_handover_migrations
+           WHERE workspace_id = $1 AND handover_kind = 'staff_departure'
+             AND source_owner_uid = $2
+           ORDER BY created_at DESC LIMIT 1`,
+          [workspaceId, departingStaffUid]
+        );
+        if (existingActive.rows[0]?.id) {
+          const loaded = await driveHandover.getMigration({
+            workspaceId,
+            callerUid,
+            migrationId: String(existingActive.rows[0].id)
+          });
+          handoverMigration = loaded.migration;
+        } else {
+          const destinationOwnerUid = input.destinationOwnerUid || ws.companyAdminUid;
+          handoverMigration = await driveHandover.startMigration({
+            workspaceId,
+            callerUid,
+            handoverKind: "staff_departure",
+            sourceOwnerUid: departingStaffUid,
+            destinationOwnerUid,
+            driveType: driveInspection.driveType,
+            sourceRootFolderId: driveInspection.memberFolderId,
+            idempotencyKey: `dep:${txRes.departureId}`
+          });
+        }
+        if (handoverMigration) {
+          await executor.query(
+            `UPDATE workspace_staff_departures
+             SET handover_migration_id = $2, updated_at = NOW()
+             WHERE id = $1`,
+            [txRes.departureId, handoverMigration.id]
+          );
+        }
+      }
+      const revokedRow = txRes.revokedRow;
+      return {
+        departedMembership: {
+          workspaceId: String(revokedRow.workspace_id),
+          userId: String(revokedRow.user_id),
+          role: "company_staff",
+          status: "revoked",
+          email: String(revokedRow.email || ""),
+          displayName: String(revokedRow.display_name || ""),
+          invitedByUid: revokedRow.invited_by_uid ? String(revokedRow.invited_by_uid) : null,
+          inviteId: revokedRow.invite_id ? String(revokedRow.invite_id) : null,
+          joinedAt: new Date(String(revokedRow.joined_at)).toISOString(),
+          revokedAt: revokedRow.revoked_at ? new Date(String(revokedRow.revoked_at)).toISOString() : null,
+          revokedByUid: revokedRow.revoked_by_uid ? String(revokedRow.revoked_by_uid) : null,
+          updatedAt: new Date(String(revokedRow.updated_at)).toISOString()
+        },
+        seatReleased: txRes.seatReleased,
+        idempotentReplay: txRes.idempotentReplay,
+        departureId: txRes.departureId,
+        departureSyncStatus,
+        driveInspection,
+        handoverMigration
+      };
+    },
+    async getDepartureRecord(workspaceId, departingStaffUid) {
+      const res = await executor.query(
+        `SELECT * FROM workspace_staff_departures
+         WHERE workspace_id = $1 AND departing_staff_uid = $2
+         ORDER BY created_at DESC LIMIT 1`,
+        [workspaceId, departingStaffUid]
+      );
+      return res.rows[0] ?? null;
+    }
+  };
+}
+
 // src/lib/productionSecurityConfig.ts
 var REQUIRED_PRODUCTION_SECRET_KEYS = [
   "MASTER_TOTP_SECRET",
@@ -49270,7 +55456,7 @@ function signMasterSessionToken(uid, role, secret, twoFactorVerified = true) {
       exp
     })
   ).toString("base64url");
-  const sig = crypto31.createHmac("sha256", secret).update(payload).digest("base64url");
+  const sig = crypto38.createHmac("sha256", secret).update(payload).digest("base64url");
   return `${payload}.${sig}`;
 }
 function verifyMasterSessionToken(token, secret) {
@@ -49279,10 +55465,10 @@ function verifyMasterSessionToken(token, secret) {
   if (parts.length !== 2) return null;
   const [payload, sig] = parts;
   if (!payload || !sig) return null;
-  const expectedSig = crypto31.createHmac("sha256", secret).update(payload).digest("base64url");
+  const expectedSig = crypto38.createHmac("sha256", secret).update(payload).digest("base64url");
   const sigBuf = Buffer.from(sig);
   const expectedBuf = Buffer.from(expectedSig);
-  if (sigBuf.length !== expectedBuf.length || !crypto31.timingSafeEqual(sigBuf, expectedBuf)) {
+  if (sigBuf.length !== expectedBuf.length || !crypto38.timingSafeEqual(sigBuf, expectedBuf)) {
     return null;
   }
   try {
@@ -49513,7 +55699,7 @@ async function createApp(options = {}) {
     ) || /^\/workspaces\/[^/]+\/sync\/(?:status|restore|diagnostics)$/.test(req.path) || /^\/workspaces\/[^/]+\/quotes\/[^/]+\/share-status$/.test(req.path)) || req.method === "POST" && req.path === "/billing/sync-entitlements");
     const activeGlobalLimiter = isLivenessProbe ? healthProbeLimiter : isReadOrSyncEndpoint ? readStatusLimiter : apiLimiter;
     const clientIp = req.ip || req.socket.remoteAddress || "unknown";
-    const globalBucketKey = isReadOrSyncEndpoint && typeof req.headers.authorization === "string" && req.headers.authorization.startsWith("Bearer ") && req.headers.authorization.slice(7).trim().length >= 24 ? `tok:${crypto31.createHash("sha256").update(req.headers.authorization.slice(7).trim()).digest("hex").slice(0, 20)}` : clientIp;
+    const globalBucketKey = isReadOrSyncEndpoint && typeof req.headers.authorization === "string" && req.headers.authorization.startsWith("Bearer ") && req.headers.authorization.slice(7).trim().length >= 24 ? `tok:${crypto38.createHash("sha256").update(req.headers.authorization.slice(7).trim()).digest("hex").slice(0, 20)}` : clientIp;
     const apiCheck = await activeGlobalLimiter.check(globalBucketKey);
     applyRateLimitHeaders(res, apiCheck);
     if (!apiCheck.allowed) {
@@ -49546,7 +55732,7 @@ async function createApp(options = {}) {
     const authHeader = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
     const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
     if (bearer && bearer.length >= 24) {
-      return `tok:${crypto31.createHash("sha256").update(bearer).digest("hex").slice(0, 20)}`;
+      return `tok:${crypto38.createHash("sha256").update(bearer).digest("hex").slice(0, 20)}`;
     }
     const rawIp = req.ip || req.socket.remoteAddress || "unknown";
     return `ip:${ipKeyGenerator(rawIp)}`;
@@ -49811,6 +55997,36 @@ async function createApp(options = {}) {
           if (result.workspaceId) {
             invalidateWorkspaceAccessCache(result.workspaceId);
             invalidateTeamBillingSyncCache(result.workspaceId);
+          }
+          if (eventType.toLowerCase() === "payment.succeeded" && postgresExecutor && (payload.data?.metadata?.addonType ?? "plan") === "plan") {
+            const d = payload.data || {};
+            const dRecord = d;
+            const meta = d.metadata || {};
+            const customer = dRecord.customer && typeof dRecord.customer === "object" ? dRecord.customer : {};
+            const payId = String(d.payment_id || webhookId || "").trim();
+            const purchaserUid = String(meta.purchaserUid || meta.uid || result.workspaceId || "").trim();
+            if (payId && purchaserUid && Number(d.total_amount ?? 0) > 0 && !Boolean(d.is_trial)) {
+              const lifecycle = createWorkspaceLifecycleService(postgresExecutor);
+              try {
+                await ensurePgMigrations();
+                await lifecycle.createCompanyWorkspaceFromVerifiedPayment({
+                  paymentId: payId,
+                  paymentStatus: "succeeded",
+                  purchaserUid,
+                  purchaserEmail: String(meta.email || customer.email || "").trim(),
+                  purchaserDisplayName: String(meta.name || customer.name || "").trim(),
+                  workspaceName: String(meta.workspaceName || meta.companyName || "").trim(),
+                  planKey: String(meta.tier || meta.plan || "starter"),
+                  seatLimit: Math.max(0, Number(meta.seatLimit ?? meta.seats ?? 0) || 0),
+                  preferredWorkspaceId: String(meta.workspaceId || result.workspaceId || "").trim() || void 0
+                });
+              } catch (lifecycleErr) {
+                console.warn(
+                  "[lifecycle] Deferred PG workspace activation after webhook:",
+                  redactSecretsForLog(lifecycleErr instanceof Error ? lifecycleErr.message : String(lifecycleErr))
+                );
+              }
+            }
           }
         }
         res.status(200).json({
@@ -50298,6 +56514,20 @@ async function createApp(options = {}) {
   });
   let workspaceDriveRepositoryRef = null;
   let driveIdentityRegistryRef = null;
+  let syncHubRef = null;
+  const resolveWorkspaceDriveDeletePolicy = async (workspaceId) => {
+    let workspaceOverride = null;
+    if (syncHubRef) {
+      try {
+        const latest = await syncHubRef.getLatestWorkspaceSettingsRecord(workspaceId);
+        if (latest?.data && "allowCustomerDriveDelete" in latest.data) {
+          workspaceOverride = latest.data.allowCustomerDriveDelete;
+        }
+      } catch {
+      }
+    }
+    return resolveEffectiveDriveDeletePolicy({ workspaceOverride });
+  };
   const serverByosBroker = options.byosBroker ?? createServerByosBroker({
     tokenStore: googleByosTokenStore,
     byosCoordinator,
@@ -50305,6 +56535,7 @@ async function createApp(options = {}) {
     getOAuthCreds,
     getStage2DriveRepository: () => workspaceDriveRepositoryRef,
     getDriveIdentityRegistry: () => driveIdentityRegistryRef,
+    checkDeletePolicy: resolveWorkspaceDriveDeletePolicy,
     onNeedsReconnect: async (wsId, reason) => {
       if (workspaceDriveRepositoryRef) {
         await workspaceDriveRepositoryRef.markConnectionStatus(wsId, "needs_reconnect", { lastError: reason }).catch(() => void 0);
@@ -50378,7 +56609,17 @@ async function createApp(options = {}) {
       );
     }
   }
+  const workspaceAuthorityOutboxService = postgresExecutor ? createWorkspaceAuthorityOutboxService(postgresExecutor) : null;
   const workspaceDriveRepository = postgresExecutor ? new WorkspaceDriveRepository(postgresExecutor) : null;
+  const workspaceLifecycleService = postgresExecutor ? createWorkspaceLifecycleService(postgresExecutor) : null;
+  const workspaceInviteService = postgresExecutor ? createWorkspaceInviteService(postgresExecutor) : null;
+  const adminTransferService = postgresExecutor ? createAdminTransferService(postgresExecutor, {
+    outboxService: workspaceAuthorityOutboxService ?? void 0
+  }) : null;
+  const driveHandoverService = postgresExecutor ? createDriveHandoverService(postgresExecutor) : null;
+  const staffDepartureDriveService = postgresExecutor ? createStaffDepartureDriveService(postgresExecutor, {
+    outboxService: workspaceAuthorityOutboxService ?? void 0
+  }) : null;
   workspaceDriveRepositoryRef = workspaceDriveRepository;
   const driveRedisLockBackend = !options.workspaceDriveProvisioner && redisPool.isConfigured() ? createPooledRedisLockBackend(redisPool, "driveLock") : null;
   const driveDistributedLock = driveRedisLockBackend ? createWorkspaceDistributedLockRunner({ lockBackend: driveRedisLockBackend }) : void 0;
@@ -50390,6 +56631,7 @@ async function createApp(options = {}) {
     withDistributedLock: driveDistributedLock,
     withPgAdvisoryLock: postgresExecutor ? (lockKey, fn) => postgresExecutor.withAdvisoryLock(lockKey, fn) : void 0,
     identityRegistry: driveIdentityRegistry,
+    checkDeletePolicy: resolveWorkspaceDriveDeletePolicy,
     getLegacyRootFolderId: async (wsId) => {
       const rec = await serverByosBroker.getFolderRegistry().getRecord(wsId).catch(() => null);
       return rec ? {
@@ -50426,11 +56668,12 @@ async function createApp(options = {}) {
     archiveInactivityMs: resolvedArchiveInactivityMs
   }) : null;
   const postgresSyncHub = syncHub;
+  syncHubRef = syncHub;
   const syncSseBroker = postgresExecutor ? options.syncSseBroker ?? createSyncSseBroker() : null;
   const commitAndBroadcastSyncOp = async (params) => {
     if (!syncHub) return null;
     try {
-      const opId = params.operationId || `op_${params.module}_${params.recordId}_${Date.now()}_${crypto31.randomBytes(4).toString("hex")}`;
+      const opId = params.operationId || `op_${params.module}_${params.recordId}_${Date.now()}_${crypto38.randomBytes(4).toString("hex")}`;
       let resolvedBaseRevision = params.baseRevision;
       if (resolvedBaseRevision === void 0 && params.opType !== "create") {
         const existingHead = await syncHub.getRecordByKey(
@@ -50476,7 +56719,7 @@ async function createApp(options = {}) {
   const archiveRedisLockBackend = redisPool.isConfigured() ? createPooledRedisLockBackend(redisPool, "archiveLock") : null;
   const archiveRedisLock = archiveRedisLockBackend ? {
     async withLock(key, fn, ttlMs = 12e4) {
-      const token = crypto31.randomBytes(16).toString("hex");
+      const token = crypto38.randomBytes(16).toString("hex");
       let acquired = false;
       try {
         acquired = await archiveRedisLockBackend.setNxPx(key, token, ttlMs);
@@ -50528,6 +56771,229 @@ async function createApp(options = {}) {
   app2.locals.syncSseBroker = syncSseBroker;
   app2.locals.cloudArchiveEngine = cloudArchiveEngine;
   app2.locals.stage2DriveSyncEngine = stage2DriveSyncEngine;
+  app2.locals.workspaceAuthorityOutboxService = workspaceAuthorityOutboxService;
+  const isExternalAdminTransferSyncConfigured = Boolean(
+    options.syncAdminTransferExternal || options.billingStore?.transferWorkspaceOwnership || hasFirebaseAdminCredentials()
+  );
+  const isExternalStaffRevokeConfigured = Boolean(
+    options.revokeStaffExternal || options.billingStore?.revokeWorkspaceMemberExternalAccess || hasFirebaseAdminCredentials()
+  );
+  const normalizeExternalTransferOutcome = (raw) => {
+    if (!raw) {
+      return {
+        firestoreSynced: true,
+        claimsUpdated: true,
+        tokensRevoked: true,
+        oldAdminClaimsUpdated: true,
+        newAdminClaimsUpdated: true,
+        oldAdminTokensRevoked: true,
+        newAdminTokensRevoked: true
+      };
+    }
+    const firestoreSynced = raw.firestoreSynced ?? true;
+    const oldAdminClaimsUpdated = raw.oldAdminClaimsUpdated ?? raw.claimsUpdated ?? true;
+    const newAdminClaimsUpdated = raw.newAdminClaimsUpdated ?? raw.claimsUpdated ?? true;
+    const oldAdminTokensRevoked = raw.oldAdminTokensRevoked ?? raw.tokensRevoked ?? true;
+    const newAdminTokensRevoked = raw.newAdminTokensRevoked ?? raw.tokensRevoked ?? true;
+    const claimsUpdated = oldAdminClaimsUpdated && newAdminClaimsUpdated;
+    const tokensRevoked = oldAdminTokensRevoked && newAdminTokensRevoked;
+    if (!raw.notConfigured && (!firestoreSynced || !claimsUpdated || !tokensRevoked)) {
+      throw new ExternalAuthoritySyncError(
+        !firestoreSynced ? "FIRESTORE_SYNC_INCOMPLETE" : !claimsUpdated ? "FIREBASE_CLAIMS_UPDATE_FAILED" : "FIREBASE_TOKEN_REVOCATION_FAILED",
+        "External Firestore/Firebase authority synchronization did not complete cleanly.",
+        {
+          firestoreSynced,
+          claimsUpdated,
+          tokensRevoked,
+          oldAdminClaimsUpdated,
+          newAdminClaimsUpdated,
+          oldAdminTokensRevoked,
+          newAdminTokensRevoked,
+          failedStep: !firestoreSynced ? "firestore_sync" : !claimsUpdated ? "custom_claims" : "revoke_refresh_tokens"
+        }
+      );
+    }
+    return {
+      firestoreSynced,
+      claimsUpdated,
+      tokensRevoked,
+      oldAdminClaimsUpdated,
+      newAdminClaimsUpdated,
+      oldAdminTokensRevoked,
+      newAdminTokensRevoked,
+      ...raw.notConfigured ? { notConfigured: true } : {}
+    };
+  };
+  if (workspaceAuthorityOutboxService) {
+    workspaceAuthorityOutboxService.registerHandlers({
+      syncAdminTransfer: async ({
+        transferId,
+        workspaceId,
+        previousAdminUid,
+        newAdminUid,
+        actorUid
+      }) => {
+        let stepOutcome;
+        if (options.syncAdminTransferExternal) {
+          stepOutcome = normalizeExternalTransferOutcome(
+            await options.syncAdminTransferExternal({
+              transferId,
+              workspaceId,
+              previousAdminUid,
+              newAdminUid,
+              actorUid
+            })
+          );
+        } else if (isExternalAdminTransferSyncConfigured && billingStore.transferWorkspaceOwnership) {
+          const res = await billingStore.transferWorkspaceOwnership({
+            workspaceId,
+            callerUid: previousAdminUid,
+            callerEmail: "",
+            callerName: "Company Admin",
+            newOwnerUid: newAdminUid
+          });
+          stepOutcome = normalizeExternalTransferOutcome({
+            firestoreSynced: res.firestoreSynced ?? true,
+            claimsUpdated: res.claimsUpdated ?? true,
+            tokensRevoked: res.tokensRevoked ?? true,
+            oldAdminClaimsUpdated: res.oldAdminClaimsUpdated,
+            newAdminClaimsUpdated: res.newAdminClaimsUpdated,
+            oldAdminTokensRevoked: res.oldAdminTokensRevoked,
+            newAdminTokensRevoked: res.newAdminTokensRevoked
+          });
+        } else {
+          stepOutcome = {
+            firestoreSynced: false,
+            claimsUpdated: false,
+            tokensRevoked: false,
+            notConfigured: true
+          };
+        }
+        const stage2Provisioner = await ensureWorkspaceDriveProvisionerReady().catch(() => null);
+        if (stage2Provisioner) {
+          try {
+            const tokenCtx = await serverByosBroker.getValidGoogleAccessToken(workspaceId);
+            await stage2Provisioner.replaceCompanyAdmin({
+              workspaceId,
+              newAdminUid,
+              googleAccountId: tokenCtx.email,
+              encryptedRefreshTokenReference: tokenCtx.tokenRef,
+              accessToken: tokenCtx.accessToken
+            });
+          } catch {
+            await stage2Provisioner.repository.markConnectionStatus(workspaceId, "needs_reconnect", {
+              connectedByUserId: newAdminUid,
+              lastError: "Admin ownership transferred; reconnect Google Drive to verify new Admin folder."
+            }).catch(() => void 0);
+          }
+        }
+        syncSseBroker?.disconnectUser(workspaceId, previousAdminUid, "permissions_changed");
+        return stepOutcome;
+      },
+      revokeStaffExternal: async ({
+        departureId,
+        workspaceId,
+        departingStaffUid,
+        actorUid,
+        reason
+      }) => {
+        let stepOutcome;
+        if (options.revokeStaffExternal) {
+          const raw = await options.revokeStaffExternal({
+            departureId,
+            workspaceId,
+            departingStaffUid,
+            actorUid,
+            reason
+          });
+          if (!raw) {
+            stepOutcome = { firestoreSynced: true, claimsUpdated: true, tokensRevoked: true };
+          } else {
+            const firestoreSynced = raw.firestoreSynced ?? true;
+            const claimsUpdated = raw.claimsUpdated ?? true;
+            const tokensRevoked = raw.tokensRevoked ?? true;
+            if (!raw.notConfigured && (!firestoreSynced || !tokensRevoked)) {
+              throw new ExternalAuthoritySyncError(
+                !firestoreSynced ? "FIRESTORE_REVOCATION_FAILED" : "FIREBASE_TOKEN_REVOCATION_FAILED",
+                "External staff revocation failed a required step.",
+                {
+                  firestoreSynced,
+                  claimsUpdated,
+                  tokensRevoked,
+                  failedStep: !firestoreSynced ? "firestore_sync" : "revoke_refresh_tokens"
+                }
+              );
+            }
+            stepOutcome = {
+              firestoreSynced,
+              claimsUpdated,
+              tokensRevoked,
+              ...raw.notConfigured ? { notConfigured: true } : {}
+            };
+          }
+        } else if (isExternalStaffRevokeConfigured && billingStore.revokeWorkspaceMemberExternalAccess) {
+          const res = await billingStore.revokeWorkspaceMemberExternalAccess({
+            workspaceId,
+            memberUid: departingStaffUid,
+            actorUid,
+            reason
+          });
+          stepOutcome = {
+            firestoreSynced: res.firestoreRevoked,
+            claimsUpdated: res.claimsUpdated,
+            tokensRevoked: res.tokensRevoked
+          };
+        } else {
+          stepOutcome = {
+            firestoreSynced: false,
+            claimsUpdated: false,
+            tokensRevoked: false,
+            notConfigured: true
+          };
+        }
+        const existingTeamMember = teamHubService.getOrSeedWorkspace(workspaceId).members.get(departingStaffUid);
+        if (existingTeamMember) {
+          try {
+            const nowIso2 = (/* @__PURE__ */ new Date()).toISOString();
+            teamHubService.applyAuthoritativeHandoverMemberState(workspaceId, {
+              uid: departingStaffUid,
+              email: existingTeamMember.email,
+              displayName: existingTeamMember.displayName,
+              workspaceId,
+              companyId: workspaceId,
+              role: existingTeamMember.systemRole,
+              status: "revoked",
+              handoverPending: false,
+              handoverOperationId: existingTeamMember.handoverOperationId ?? null,
+              handoverStage: existingTeamMember.handoverStage ?? null,
+              handoverReason: reason ?? existingTeamMember.handoverReason ?? null,
+              handoverSuspendedAt: existingTeamMember.handoverSuspendedAt ?? null,
+              handoverSuspendedByUid: existingTeamMember.handoverSuspendedByUid ?? null,
+              handoverReplacementUid: existingTeamMember.handoverReplacementUid ?? null,
+              handoverCompletedAt: existingTeamMember.handoverCompletedAt ?? null,
+              handoverCompletedByUid: existingTeamMember.handoverCompletedByUid ?? null,
+              updatedAt: nowIso2
+            });
+            await teamHubService.persistWorkspace(workspaceId).catch(() => void 0);
+          } catch {
+          }
+        }
+        syncSseBroker?.disconnectUser(workspaceId, departingStaffUid, "access_revoked");
+        await syncHub?.revokeSseTicketsForUser(workspaceId, departingStaffUid).catch(() => void 0);
+        if (workspaceDriveProvisioner) {
+          await workspaceDriveProvisioner.handleStaffDeparture({ workspaceId, departingUserId: departingStaffUid }).catch(() => void 0);
+        }
+        return stepOutcome;
+      },
+      onWorkspaceAuthorityUpdated: (workspaceId) => {
+        invalidateMasterDirectoryCache();
+        invalidateWorkspaceAccessCache(workspaceId);
+        invalidateMemberAccessCache(workspaceId);
+        invalidateHandoverSnapshotCache(workspaceId);
+        invalidateTeamBillingSyncCache(workspaceId);
+      }
+    });
+  }
   const shouldStartArchiveScheduler = options.startArchiveScheduler ?? (process.env.NODE_ENV !== "test" && process.env.VITEST !== "true");
   if (cloudArchiveEngine && shouldStartArchiveScheduler) {
     cloudArchiveEngine.startBackgroundScheduler();
@@ -50535,8 +57001,66 @@ async function createApp(options = {}) {
   if (stage2DriveSyncEngine && shouldStartArchiveScheduler) {
     stage2DriveSyncEngine.startBackgroundScheduler();
   }
+  if (workspaceAuthorityOutboxService && shouldStartArchiveScheduler) {
+    workspaceAuthorityOutboxService.startBackgroundScheduler();
+    void workspaceAuthorityOutboxService.runDueRetriesOnce().catch(() => void 0);
+  }
   const masterTokenVerifier = options.verifyMasterToken || options.firestoreApi?.verifyToken || verifyFirebaseIdTokenSmart;
   const criticalTokenVerifier = options.verifyMasterToken || options.firestoreApi?.verifyTokenCritical || options.firestoreApi?.verifyToken || verifyFirebaseIdTokenRevoked;
+  const resolveAuthoritativePgAccess = async (workspaceId, callerUid) => {
+    if (!postgresExecutor || !workspaceLifecycleService) {
+      return {
+        knownInPg: false,
+        memberAllowed: false,
+        adminAllowed: false,
+        hasPendingTransfer: false
+      };
+    }
+    try {
+      await ensurePgMigrations();
+      const ws = await workspaceLifecycleService.getWorkspace(workspaceId);
+      if (!ws) {
+        return {
+          knownInPg: false,
+          memberAllowed: false,
+          adminAllowed: false,
+          hasPendingTransfer: false
+        };
+      }
+      if (ws.subscriptionStatus === "suspended" || ws.subscriptionStatus === "expired") {
+        return {
+          knownInPg: true,
+          memberAllowed: false,
+          adminAllowed: false,
+          hasPendingTransfer: false,
+          companyAdminUid: ws.companyAdminUid,
+          reason: ws.subscriptionStatus === "expired" ? "WORKSPACE_EXPIRED" : "WORKSPACE_SUSPENDED"
+        };
+      }
+      const membership = await workspaceLifecycleService.getMembership(workspaceId, callerUid);
+      const memberAllowed = Boolean(membership && membership.status === "active");
+      const txAuthority = adminTransferService ? await adminTransferService.getWorkspaceTransferAuthorityState(workspaceId) : { hasPendingSyncTransfer: false, pendingTransfer: null };
+      const adminAllowed = Boolean(
+        memberAllowed && membership?.role === "company_admin" && ws.companyAdminUid === callerUid && !txAuthority.hasPendingSyncTransfer
+      );
+      return {
+        knownInPg: true,
+        memberAllowed,
+        adminAllowed,
+        hasPendingTransfer: txAuthority.hasPendingSyncTransfer,
+        companyAdminUid: ws.companyAdminUid,
+        reason: txAuthority.hasPendingSyncTransfer ? "ADMIN_TRANSFER_SYNC_PENDING" : !memberAllowed ? "MEMBERSHIP_REVOKED_OR_MISSING" : !adminAllowed ? "COMPANY_ADMIN_REQUIRED" : void 0
+      };
+    } catch {
+      return {
+        knownInPg: true,
+        memberAllowed: false,
+        adminAllowed: false,
+        hasPendingTransfer: true,
+        reason: "PG_AUTHORITY_UNAVAILABLE"
+      };
+    }
+  };
   const resolveWorkspaceAccessState = async (workspaceId, idToken) => {
     if (options.firestoreApi?.isWorkspacePassActive || options.firestoreApi?.isWorkspaceSuspended) {
       const suspended = options.firestoreApi.isWorkspaceSuspended ? await options.firestoreApi.isWorkspaceSuspended(workspaceId) : false;
@@ -50626,6 +57150,10 @@ async function createApp(options = {}) {
   const verifyWorkspaceMemberAccess = async (caller, workspaceId, idToken) => {
     if (caller.emailVerified && caller.admin === true) return true;
     if (caller.role === "admin_staff") return false;
+    const pgAccess = await resolveAuthoritativePgAccess(workspaceId, caller.uid);
+    if (pgAccess.knownInPg) {
+      return pgAccess.memberAllowed;
+    }
     if (workspaceId === caller.uid && caller.role !== "company_staff") return true;
     const cachedStatus = teamHubService.getMemberLiveStatus(workspaceId, caller.uid);
     if (cachedStatus === "suspended" || cachedStatus === "revoked") {
@@ -51254,10 +57782,10 @@ async function createApp(options = {}) {
       return;
     }
     const rawIdemHeader = typeof req.headers["idempotency-key"] === "string" ? req.headers["idempotency-key"].trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64) : "";
-    const randSuffix = `${Date.now().toString(36)}_${crypto31.randomBytes(5).toString("hex")}`;
+    const randSuffix = `${Date.now().toString(36)}_${crypto38.randomBytes(5).toString("hex")}`;
     const jobId = rawIdemHeader ? `aijob_${rawIdemHeader}` : `aijob_${randSuffix}`;
     const reservationId = rawIdemHeader ? `airesv_${rawIdemHeader}` : `airesv_${randSuffix}`;
-    const payloadSha256 = crypto31.createHash("sha256").update(JSON.stringify({ taskType, payloadBody })).digest("hex");
+    const payloadSha256 = crypto38.createHash("sha256").update(JSON.stringify({ taskType, payloadBody })).digest("hex");
     if (rawIdemHeader) {
       try {
         const existingRes = await aiCreditStore.getReservation(ctx.workspaceId, reservationId);
@@ -52256,7 +58784,7 @@ async function createApp(options = {}) {
   if (IS_PROD && !hasConfiguredSessionSecret) {
     throw new Error("MASTER_SESSION_SECRET is required in production.");
   }
-  const masterSessionSecret = rawSessionSecretEnv || crypto31.randomBytes(32).toString("hex");
+  const masterSessionSecret = rawSessionSecretEnv || crypto38.randomBytes(32).toString("hex");
   const configuredTotpSecret = (options.masterTotpSecret ?? process.env.MASTER_TOTP_SECRET ?? "").trim();
   if (IS_PROD && !configuredTotpSecret) {
     throw new Error("MASTER_TOTP_SECRET is required in production.");
@@ -52860,7 +59388,7 @@ async function createApp(options = {}) {
       res.status(400).json({ error: "Name, email, and message are required." });
       return;
     }
-    const ticketId = `INQ-${crypto31.randomBytes(4).toString("hex").toUpperCase()}`;
+    const ticketId = `INQ-${crypto38.randomBytes(4).toString("hex").toUpperCase()}`;
     const formattedDescription = [
       `[${ticketId}] Public Inquiry (${cleanTopic})`,
       `From: ${cleanName} <${cleanEmail}>${cleanCompany ? ` \xB7 Company: ${cleanCompany}` : ""}`,
@@ -52868,7 +59396,7 @@ async function createApp(options = {}) {
     ].join("\n");
     try {
       const saved = await feedbackService.submitReport({
-        userId: `public:${crypto31.createHash("sha256").update(cleanEmail).digest("hex").slice(0, 16)}`,
+        userId: `public:${crypto38.createHash("sha256").update(cleanEmail).digest("hex").slice(0, 16)}`,
         userEmail: cleanEmail,
         userDisplayName: cleanName,
         workspaceId: "public-contact-enquiries",
@@ -53567,6 +60095,353 @@ async function createApp(options = {}) {
       });
     }
   });
+  app2.post("/api/account/register-personal", authInviteRouteLimiter, async (req, res) => {
+    const authHeader = req.headers.authorization || "";
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: "Authentication required (Bearer Firebase ID token)." });
+      return;
+    }
+    const caller = await masterTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: "Invalid or expired authentication token." });
+      return;
+    }
+    if (!workspaceLifecycleService) {
+      res.status(503).json({ error: "Account lifecycle service requires PostgreSQL." });
+      return;
+    }
+    const schema = z4.object({ displayName: z4.string().trim().max(120).optional() }).strict();
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid request payload." });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const result = await workspaceLifecycleService.registerPersonalAccount({
+        uid: caller.uid,
+        email: caller.email,
+        displayName: parsed.data.displayName || caller.displayName,
+        emailVerified: caller.emailVerified
+      });
+      res.status(result.created ? 201 : 200).json({ ok: true, ...result });
+    } catch (err) {
+      if (err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("Personal account registration failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to register personal account." });
+    }
+  });
+  app2.get("/api/account/workspaces", authInviteRouteLimiter, async (req, res) => {
+    const authHeader = req.headers.authorization || "";
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: "Authentication required." });
+      return;
+    }
+    const caller = await masterTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: "Invalid or expired authentication token." });
+      return;
+    }
+    if (!workspaceLifecycleService) {
+      res.status(503).json({ error: "Account lifecycle service requires PostgreSQL." });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const account = await workspaceLifecycleService.getAccount(caller.uid);
+      const workspaces = await workspaceLifecycleService.listUserWorkspaces(caller.uid);
+      res.status(200).json({
+        ok: true,
+        account,
+        activeWorkspaceId: account?.activeWorkspaceId ?? null,
+        scope: account?.activeWorkspaceId ? "company" : "personal",
+        workspaces
+      });
+    } catch (err) {
+      if (err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("List account workspaces failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to load workspaces." });
+    }
+  });
+  app2.post("/api/account/active-workspace", authInviteRouteLimiter, async (req, res) => {
+    const authHeader = req.headers.authorization || "";
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: "Authentication required." });
+      return;
+    }
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: "Invalid or expired authentication token." });
+      return;
+    }
+    if (!workspaceLifecycleService) {
+      res.status(503).json({ error: "Account lifecycle service requires PostgreSQL." });
+      return;
+    }
+    const schema = z4.object({ targetWorkspaceId: z4.string().trim().min(1).max(128).nullable() }).strict();
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid workspace selection." });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const switched = await workspaceLifecycleService.switchActiveWorkspace({
+        uid: caller.uid,
+        targetWorkspaceId: parsed.data.targetWorkspaceId
+      });
+      res.status(200).json({ ok: true, ...switched });
+    } catch (err) {
+      if (err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("Active workspace switch failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to switch workspace." });
+    }
+  });
+  app2.post("/api/invites/codes", authInviteRouteLimiter, async (req, res) => {
+    const authHeader = req.headers.authorization || "";
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: "Authentication required." });
+      return;
+    }
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: "Invalid or expired authentication token." });
+      return;
+    }
+    if (!caller.emailVerified) {
+      res.status(403).json({ error: "Verify your email address before creating invitation codes." });
+      return;
+    }
+    if (!workspaceInviteService) {
+      res.status(503).json({ error: "Invitation code service requires PostgreSQL." });
+      return;
+    }
+    const schema = z4.object({
+      workspaceId: z4.string().trim().min(1).max(128),
+      boundEmail: z4.string().trim().email().max(200).nullable().optional(),
+      maxUses: z4.number().int().min(1).max(500).optional(),
+      expiresInDays: z4.number().int().min(1).max(90).optional()
+    }).strict();
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid invitation payload." });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const pgAccess = await resolveAuthoritativePgAccess(parsed.data.workspaceId, caller.uid);
+      if (pgAccess.knownInPg && !pgAccess.adminAllowed) {
+        res.status(403).json({
+          error: "Forbidden: active Company Admin authority is required to create invitation codes.",
+          code: pgAccess.reason || "COMPANY_ADMIN_REQUIRED"
+        });
+        return;
+      }
+      const created = await workspaceInviteService.createInviteCode({
+        workspaceId: parsed.data.workspaceId,
+        callerUid: caller.uid,
+        boundEmail: parsed.data.boundEmail ?? null,
+        maxUses: parsed.data.maxUses,
+        expiresInDays: parsed.data.expiresInDays
+      });
+      res.status(201).json({ ok: true, ...created });
+    } catch (err) {
+      if (err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("Create invite code failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to create invitation code." });
+    }
+  });
+  app2.get("/api/invites/codes/:workspaceId", authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || "").trim();
+    if (!workspaceId) {
+      res.status(400).json({ error: "workspaceId is required." });
+      return;
+    }
+    const authHeader = req.headers.authorization || "";
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: "Authentication required." });
+      return;
+    }
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: "Invalid or expired authentication token." });
+      return;
+    }
+    if (!workspaceInviteService) {
+      res.status(503).json({ error: "Invitation code service requires PostgreSQL." });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const pgAccess = await resolveAuthoritativePgAccess(workspaceId, caller.uid);
+      if (pgAccess.knownInPg && !pgAccess.adminAllowed) {
+        res.status(403).json({
+          error: "Forbidden: active Company Admin authority is required to list invitation codes.",
+          code: pgAccess.reason || "COMPANY_ADMIN_REQUIRED"
+        });
+        return;
+      }
+      const invites = await workspaceInviteService.listInviteCodes({
+        workspaceId,
+        callerUid: caller.uid
+      });
+      res.status(200).json({ ok: true, invites });
+    } catch (err) {
+      if (err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("List invite codes failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to list invitation codes." });
+    }
+  });
+  app2.post("/api/invites/codes/:inviteId/revoke", authInviteRouteLimiter, async (req, res) => {
+    const inviteId = String(req.params.inviteId || "").trim();
+    const authHeader = req.headers.authorization || "";
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: "Authentication required." });
+      return;
+    }
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: "Invalid or expired authentication token." });
+      return;
+    }
+    if (!workspaceInviteService) {
+      res.status(503).json({ error: "Invitation code service requires PostgreSQL." });
+      return;
+    }
+    const schema = z4.object({ workspaceId: z4.string().trim().min(1).max(128) }).strict();
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "workspaceId is required." });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const pgAccess = await resolveAuthoritativePgAccess(parsed.data.workspaceId, caller.uid);
+      if (pgAccess.knownInPg && !pgAccess.adminAllowed) {
+        res.status(403).json({
+          error: "Forbidden: active Company Admin authority is required to revoke invitation codes.",
+          code: pgAccess.reason || "COMPANY_ADMIN_REQUIRED"
+        });
+        return;
+      }
+      const invite = await workspaceInviteService.revokeInviteCode({
+        inviteId,
+        workspaceId: parsed.data.workspaceId,
+        callerUid: caller.uid
+      });
+      res.status(200).json({ ok: true, invite });
+    } catch (err) {
+      if (err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("Revoke invite code failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to revoke invitation code." });
+    }
+  });
+  app2.post("/api/invites/validate", authInviteRouteLimiter, async (req, res) => {
+    const authHeader = req.headers.authorization || "";
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: "Authentication required." });
+      return;
+    }
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: "Invalid or expired authentication token." });
+      return;
+    }
+    if (!workspaceInviteService) {
+      res.status(503).json({ error: "Invitation code service requires PostgreSQL." });
+      return;
+    }
+    const schema = z4.object({ code: z4.string().trim().min(4).max(64) }).strict();
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Enter a valid invitation code." });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const preview = await workspaceInviteService.validateInviteCode({
+        code: parsed.data.code,
+        callerUid: caller.uid,
+        callerEmail: caller.email
+      });
+      res.status(200).json({ ok: true, ...preview });
+    } catch (err) {
+      if (err instanceof WorkspaceInviteError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("Validate invite code failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to validate invitation code." });
+    }
+  });
+  app2.post("/api/invites/join", authInviteRouteLimiter, async (req, res) => {
+    const authHeader = req.headers.authorization || "";
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: "Authentication required." });
+      return;
+    }
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: "Invalid or expired authentication token." });
+      return;
+    }
+    if (!workspaceInviteService) {
+      res.status(503).json({ error: "Invitation code service requires PostgreSQL." });
+      return;
+    }
+    const schema = z4.object({ code: z4.string().trim().min(4).max(64) }).strict();
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Enter a valid invitation code." });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const joined = await workspaceInviteService.joinWithInviteCode({
+        code: parsed.data.code,
+        callerUid: caller.uid,
+        callerEmail: caller.email,
+        callerDisplayName: caller.displayName,
+        emailVerified: caller.emailVerified
+      });
+      invalidateWorkspaceAccessCache(joined.workspace.workspaceId);
+      invalidateMemberAccessCache(joined.workspace.workspaceId);
+      res.status(joined.alreadyMember ? 200 : 201).json({ ok: true, ...joined });
+    } catch (err) {
+      if (err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("Join company with invite code failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to join company workspace." });
+    }
+  });
   app2.post("/api/workspaces/:workspaceId/transfer-ownership", authInviteRouteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     if (!isValidFirestoreId(workspaceId)) {
@@ -53588,8 +60463,16 @@ async function createApp(options = {}) {
       res.status(403).json({ error: "Verify your email address before transferring ownership." });
       return;
     }
-    if (caller.role === "company_staff") {
+    if (caller.role === "company_staff" || caller.role === "admin_staff") {
       res.status(403).json({ error: "Forbidden: only the Company Admin can transfer ownership." });
+      return;
+    }
+    const authTimeCheck = validateVerifiedAuthTime(caller.authTime);
+    if (!authTimeCheck.valid) {
+      res.status(403).json({
+        code: "STEP_UP_AUTH_REQUIRED",
+        error: "Please re-authenticate within the last 15 minutes before transferring Company Admin ownership."
+      });
       return;
     }
     const parsed = transferOwnershipSchema.safeParse(req.body);
@@ -53599,44 +60482,91 @@ async function createApp(options = {}) {
       });
       return;
     }
-    if (!billingStore.transferWorkspaceOwnership) {
-      res.status(501).json({ error: "Ownership transfer handler is not configured." });
-      return;
-    }
     try {
-      const result = await billingStore.transferWorkspaceOwnership({
-        workspaceId,
-        callerUid: caller.uid,
-        callerEmail: caller.email,
-        callerName: caller.email.split("@")[0] || "Company Admin",
-        newOwnerUid: parsed.data.newOwnerUid
-      });
-      const stage2Provisioner = await ensureWorkspaceDriveProvisionerReady();
-      if (stage2Provisioner) {
-        try {
-          const tokenCtx = await serverByosBroker.getValidGoogleAccessToken(workspaceId);
-          await stage2Provisioner.replaceCompanyAdmin({
+      let handledViaPgTransfer = false;
+      if (adminTransferService && workspaceLifecycleService) {
+        await ensurePgMigrations();
+        const wsRecord = await workspaceLifecycleService.getWorkspace(workspaceId);
+        if (wsRecord) {
+          handledViaPgTransfer = true;
+          const initiated = await adminTransferService.initiateTransfer({
             workspaceId,
-            newAdminUid: parsed.data.newOwnerUid,
-            googleAccountId: tokenCtx.email,
-            encryptedRefreshTokenReference: tokenCtx.tokenRef,
-            accessToken: tokenCtx.accessToken
+            callerUid: caller.uid,
+            proposedAdminUid: parsed.data.newOwnerUid,
+            verifiedAuthTimeSec: caller.authTime
           });
-        } catch {
-          await stage2Provisioner.repository.markConnectionStatus(workspaceId, "needs_reconnect", {
-            connectedByUserId: parsed.data.newOwnerUid,
-            lastError: "Admin ownership transferred; reconnect Google Drive to verify new Admin folder."
-          }).catch(() => void 0);
+          const transfer = await adminTransferService.confirmTransfer({
+            workspaceId,
+            callerUid: caller.uid,
+            transferId: initiated.transfer.id,
+            confirmToken: initiated.confirmToken,
+            useRegisteredOutboxHandler: true
+          });
+          invalidateMasterDirectoryCache();
+          invalidateWorkspaceAccessCache(workspaceId);
+          invalidateMemberAccessCache(workspaceId);
+          invalidateTeamBillingSyncCache(workspaceId);
+          res.status(transfer.status === "completed" ? 200 : 202).json({
+            ok: true,
+            workspaceId,
+            previousOwnerUid: transfer.previousAdminUid,
+            newOwnerUid: transfer.proposedAdminUid,
+            transfer
+          });
+          return;
         }
       }
-      invalidateMasterDirectoryCache();
-      invalidateWorkspaceAccessCache(workspaceId);
-      invalidateMemberAccessCache(workspaceId);
-      invalidateTeamBillingSyncCache(workspaceId);
-      res.status(200).json(result);
+      if (!handledViaPgTransfer) {
+        if (!billingStore.transferWorkspaceOwnership) {
+          res.status(501).json({ error: "Ownership transfer handler is not configured." });
+          return;
+        }
+        const result = await billingStore.transferWorkspaceOwnership({
+          workspaceId,
+          callerUid: caller.uid,
+          callerEmail: caller.email,
+          callerName: caller.email.split("@")[0] || "Company Admin",
+          newOwnerUid: parsed.data.newOwnerUid
+        });
+        const stage2Provisioner = await ensureWorkspaceDriveProvisionerReady();
+        if (stage2Provisioner) {
+          try {
+            const tokenCtx = await serverByosBroker.getValidGoogleAccessToken(workspaceId);
+            await stage2Provisioner.replaceCompanyAdmin({
+              workspaceId,
+              newAdminUid: parsed.data.newOwnerUid,
+              googleAccountId: tokenCtx.email,
+              encryptedRefreshTokenReference: tokenCtx.tokenRef,
+              accessToken: tokenCtx.accessToken
+            });
+          } catch {
+            await stage2Provisioner.repository.markConnectionStatus(workspaceId, "needs_reconnect", {
+              connectedByUserId: parsed.data.newOwnerUid,
+              lastError: "Admin ownership transferred; reconnect Google Drive to verify new Admin folder."
+            }).catch(() => void 0);
+          }
+        }
+        invalidateMasterDirectoryCache();
+        invalidateWorkspaceAccessCache(workspaceId);
+        invalidateMemberAccessCache(workspaceId);
+        invalidateTeamBillingSyncCache(workspaceId);
+        res.status(200).json(result);
+      }
     } catch (err) {
-      if (err instanceof BillingHttpError) {
-        res.status(err.status).json({ error: err.message });
+      if (err instanceof ExternalAuthoritySyncError) {
+        res.status(err.status).json({
+          error: err.message,
+          code: err.code || "EXTERNAL_SYNC_FAILED",
+          retryable: err.retryable,
+          details: err.details
+        });
+        return;
+      }
+      if (err instanceof BillingHttpError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({
+          error: err.message,
+          ...err instanceof WorkspaceLifecycleError ? { code: err.code } : {}
+        });
         return;
       }
       console.error(
@@ -53644,6 +60574,853 @@ async function createApp(options = {}) {
         redactSecretsForLog(err instanceof Error ? err.message : String(err))
       );
       res.status(500).json({ error: "Unable to transfer workspace ownership right now." });
+    }
+  });
+  app2.get("/api/workspace/:workspaceId/admin/transfer/readiness", authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || "").trim();
+    const proposedAdminUid = String(req.query.proposedAdminUid || "").trim();
+    if (!isValidFirestoreId(workspaceId) || !proposedAdminUid) {
+      res.status(400).json({ error: "workspaceId and proposedAdminUid are required." });
+      return;
+    }
+    const authHeader = req.headers.authorization || "";
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: "Authentication required." });
+      return;
+    }
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
+    if (!caller || !caller.emailVerified) {
+      res.status(403).json({ error: "Verified authentication is required." });
+      return;
+    }
+    if (!adminTransferService) {
+      res.status(503).json({ error: "Company Admin transfer service requires PostgreSQL." });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const readiness = await adminTransferService.checkReadiness({
+        workspaceId,
+        callerUid: caller.uid,
+        proposedAdminUid
+      });
+      res.status(200).json({ ok: true, ...readiness });
+    } catch (err) {
+      if (err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("Admin transfer readiness check failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to check transfer readiness." });
+    }
+  });
+  app2.post("/api/workspace/:workspaceId/admin/transfer/initiate", authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || "").trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: "Invalid workspaceId format." });
+      return;
+    }
+    const authHeader = req.headers.authorization || "";
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: "Authentication required." });
+      return;
+    }
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
+    if (!caller || !caller.emailVerified) {
+      res.status(403).json({ error: "Verified authentication is required." });
+      return;
+    }
+    if (!adminTransferService) {
+      res.status(503).json({ error: "Company Admin transfer service requires PostgreSQL." });
+      return;
+    }
+    const schema = z4.object({
+      proposedAdminUid: z4.string().trim().min(1).max(128),
+      idempotencyKey: z4.string().trim().min(1).max(120).optional()
+    }).strict();
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid transfer initiation payload." });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const initiated = await adminTransferService.initiateTransfer({
+        workspaceId,
+        callerUid: caller.uid,
+        proposedAdminUid: parsed.data.proposedAdminUid,
+        verifiedAuthTimeSec: caller.authTime,
+        idempotencyKey: parsed.data.idempotencyKey ?? null
+      });
+      res.status(201).json({ ok: true, ...initiated });
+    } catch (err) {
+      if (err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("Admin transfer initiate failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to initiate Company Admin transfer." });
+    }
+  });
+  app2.post("/api/workspace/:workspaceId/admin/transfer/confirm", authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || "").trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: "Invalid workspaceId format." });
+      return;
+    }
+    const authHeader = req.headers.authorization || "";
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: "Authentication required." });
+      return;
+    }
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
+    if (!caller || !caller.emailVerified) {
+      res.status(403).json({ error: "Verified authentication is required." });
+      return;
+    }
+    if (!adminTransferService) {
+      res.status(503).json({ error: "Company Admin transfer service requires PostgreSQL." });
+      return;
+    }
+    const schema = z4.object({
+      transferId: z4.string().trim().min(1).max(128),
+      confirmToken: z4.string().trim().min(8).max(256)
+    }).strict();
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "transferId and confirmToken are required." });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const transfer = await adminTransferService.confirmTransfer({
+        workspaceId,
+        callerUid: caller.uid,
+        transferId: parsed.data.transferId,
+        confirmToken: parsed.data.confirmToken,
+        useRegisteredOutboxHandler: true
+      });
+      invalidateMasterDirectoryCache();
+      invalidateWorkspaceAccessCache(workspaceId);
+      invalidateMemberAccessCache(workspaceId);
+      invalidateTeamBillingSyncCache(workspaceId);
+      res.status(200).json({ ok: true, transfer });
+    } catch (err) {
+      if (err instanceof AdminTransferError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("Admin transfer confirm failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to confirm Company Admin transfer." });
+    }
+  });
+  app2.get("/api/workspace/:workspaceId/admin/transfer/:transferId", authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || "").trim();
+    const transferId = String(req.params.transferId || "").trim();
+    const authHeader = req.headers.authorization || "";
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: "Authentication required." });
+      return;
+    }
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: "Invalid or expired authentication token." });
+      return;
+    }
+    if (!adminTransferService) {
+      res.status(503).json({ error: "Company Admin transfer service requires PostgreSQL." });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const transfer = await adminTransferService.getTransferStatus({
+        workspaceId,
+        callerUid: caller.uid,
+        transferId
+      });
+      const outboxItem = workspaceAuthorityOutboxService ? await workspaceAuthorityOutboxService.getOutboxItemByEntity("admin_transfer_sync", workspaceId, transferId).catch(() => null) : null;
+      res.status(200).json({
+        ok: true,
+        transfer,
+        outbox: outboxItem ? {
+          status: outboxItem.status,
+          attempts: outboxItem.attempts,
+          maxAttempts: outboxItem.maxAttempts,
+          nextRetryAt: outboxItem.nextRetryAt,
+          lastAttemptAt: outboxItem.lastAttemptAt,
+          lastErrorCode: outboxItem.lastErrorCode
+        } : null
+      });
+    } catch (err) {
+      if (err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("Admin transfer status failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to load transfer status." });
+    }
+  });
+  app2.post("/api/workspace/:workspaceId/admin/transfer/:transferId/retry-sync", authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || "").trim();
+    const transferId = String(req.params.transferId || "").trim();
+    const authHeader = req.headers.authorization || "";
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: "Authentication required." });
+      return;
+    }
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: "Invalid or expired authentication token." });
+      return;
+    }
+    if (!adminTransferService) {
+      res.status(503).json({ error: "Company Admin transfer service requires PostgreSQL." });
+      return;
+    }
+    if (!isExternalAdminTransferSyncConfigured) {
+      res.status(501).json({ error: "Firestore sync handler is not configured." });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const transfer = await adminTransferService.retryFirestoreSync({
+        workspaceId,
+        callerUid: caller.uid,
+        transferId,
+        useRegisteredOutboxHandler: true
+      });
+      invalidateMasterDirectoryCache();
+      invalidateWorkspaceAccessCache(workspaceId);
+      invalidateMemberAccessCache(workspaceId);
+      invalidateTeamBillingSyncCache(workspaceId);
+      res.status(200).json({ ok: true, transfer });
+    } catch (err) {
+      if (err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("Admin transfer retry-sync failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to retry Firestore sync." });
+    }
+  });
+  const buildDriveHandoverAdapterForMigration = (migration) => {
+    if (options.driveHandoverAdapterFactory) {
+      return options.driveHandoverAdapterFactory(migration);
+    }
+    return createGoogleDriveHandoverAdapter({
+      workspaceId: migration.workspaceId,
+      migrationId: migration.id,
+      driveType: migration.driveType,
+      sourceOwnerUid: migration.sourceOwnerUid,
+      destinationOwnerUid: migration.destinationOwnerUid,
+      sourceGoogleAccount: migration.sourceGoogleAccount,
+      destinationGoogleAccount: migration.destinationGoogleAccount,
+      tokenStore: googleByosTokenStore,
+      fetchImpl: oauthFetchImpl,
+      getOAuthCreds,
+      onResumableSessionUpdated: driveHandoverService ? (progress) => driveHandoverService.updateItemResumableProgress(progress) : void 0
+    });
+  };
+  const authenticateAdminHandoverCaller = async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || "").trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: "Invalid workspaceId format." });
+      return null;
+    }
+    const authHeader = req.headers.authorization || "";
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: "Authentication required." });
+      return null;
+    }
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
+    if (!caller || !caller.emailVerified) {
+      res.status(403).json({ error: "Verified authentication is required." });
+      return null;
+    }
+    if (!driveHandoverService || !postgresExecutor) {
+      res.status(503).json({ error: "Drive handover service requires PostgreSQL." });
+      return null;
+    }
+    await ensurePgMigrations();
+    const pgAccess = await resolveAuthoritativePgAccess(workspaceId, caller.uid);
+    if (pgAccess.knownInPg && pgAccess.hasPendingTransfer) {
+      res.status(403).json({
+        error: "Company Admin transfer synchronization is pending. Complete authority sync first.",
+        code: "ADMIN_TRANSFER_SYNC_PENDING"
+      });
+      return null;
+    }
+    if (pgAccess.knownInPg && !pgAccess.adminAllowed) {
+      res.status(403).json({
+        error: "Forbidden: active Company Admin authority is required for Drive handover.",
+        code: pgAccess.reason || "COMPANY_ADMIN_REQUIRED"
+      });
+      return null;
+    }
+    return { workspaceId, caller };
+  };
+  app2.post("/api/workspace/:workspaceId/drive/handover/start", authInviteRouteLimiter, async (req, res) => {
+    const authCtx = await authenticateAdminHandoverCaller(req, res).catch((err) => {
+      console.error("Auth Drive handover start failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to verify Drive handover authorization." });
+      return null;
+    });
+    if (!authCtx || !driveHandoverService) return;
+    const { workspaceId, caller } = authCtx;
+    const schema = z4.object({
+      handoverKind: z4.enum(["admin_transfer", "staff_departure"]),
+      sourceOwnerUid: z4.string().trim().min(1).max(128),
+      destinationOwnerUid: z4.string().trim().min(1).max(128),
+      driveType: z4.enum(["my_drive_personal", "my_drive_workspace", "shared_drive", "unknown"]),
+      sourceRootFolderId: z4.string().trim().max(256).nullable().optional(),
+      sharedDriveId: z4.string().trim().max(256).nullable().optional(),
+      sourceGoogleAccount: z4.string().trim().max(200).nullable().optional(),
+      destinationGoogleAccount: z4.string().trim().max(200).nullable().optional(),
+      idempotencyKey: z4.string().trim().max(120).nullable().optional()
+    }).strict();
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid Drive handover payload." });
+      return;
+    }
+    try {
+      let resolvedSourceRoot = parsed.data.sourceRootFolderId ?? null;
+      let resolvedSourceGoogleAccount = parsed.data.sourceGoogleAccount ?? null;
+      if (workspaceDriveRepository) {
+        if (parsed.data.handoverKind === "admin_transfer") {
+          const conn = await workspaceDriveRepository.getConnection(workspaceId);
+          if (!resolvedSourceRoot && conn?.rootFolderId) {
+            resolvedSourceRoot = conn.rootFolderId;
+          }
+          if (!resolvedSourceGoogleAccount && conn?.googleAccountId) {
+            resolvedSourceGoogleAccount = conn.googleAccountId;
+          }
+        } else {
+          const memberFolder = await workspaceDriveRepository.getMemberFolder(
+            workspaceId,
+            parsed.data.sourceOwnerUid
+          );
+          if (!resolvedSourceRoot && memberFolder?.memberRootFolderId) {
+            resolvedSourceRoot = memberFolder.memberRootFolderId;
+          }
+        }
+      }
+      const migration = await driveHandoverService.startMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        ...parsed.data,
+        sourceRootFolderId: resolvedSourceRoot,
+        sourceGoogleAccount: resolvedSourceGoogleAccount
+      });
+      res.status(201).json({ ok: true, migration });
+    } catch (err) {
+      if (err instanceof DriveHandoverError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("Start Drive handover failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to start Drive handover migration." });
+    }
+  });
+  app2.get("/api/workspace/:workspaceId/drive/handover/:migrationId", authInviteRouteLimiter, async (req, res) => {
+    const authCtx = await authenticateAdminHandoverCaller(req, res).catch((err) => {
+      console.error("Auth Drive handover get failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to verify Drive handover authorization." });
+      return null;
+    });
+    if (!authCtx || !driveHandoverService) return;
+    const { workspaceId, caller } = authCtx;
+    const migrationId = String(req.params.migrationId || "").trim();
+    try {
+      const result = await driveHandoverService.getMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId
+      });
+      res.status(200).json({ ok: true, ...result });
+    } catch (err) {
+      if (err instanceof DriveHandoverError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("Get Drive handover status failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to load Drive handover status." });
+    }
+  });
+  app2.get("/api/workspace/:workspaceId/drive/handover/:migrationId/oauth-url", authInviteRouteLimiter, async (req, res) => {
+    const authCtx = await authenticateAdminHandoverCaller(req, res).catch((err) => {
+      console.error("Auth Drive handover oauth-url failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to verify Drive handover authorization." });
+      return null;
+    });
+    if (!authCtx || !driveHandoverService) return;
+    const { workspaceId, caller } = authCtx;
+    const migrationId = String(req.params.migrationId || "").trim();
+    const roleRaw = typeof req.query.role === "string" ? req.query.role.trim() : "";
+    if (roleRaw !== "source" && roleRaw !== "destination") {
+      res.status(400).json({ error: 'Query parameter "role" must be either "source" or "destination".' });
+      return;
+    }
+    const creds = getOAuthCreds();
+    const baseUrl = resolveAppBaseUrl(req);
+    const redirectUri = `${baseUrl}/api/byos/google/callback`;
+    if (!creds.googleClientId || !creds.googleClientSecret) {
+      res.status(503).json({
+        setupRequired: true,
+        provider: "google",
+        redirectUri,
+        requiredSecrets: ["GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET"],
+        error: "Google Drive OAuth is not configured on the server."
+      });
+      return;
+    }
+    try {
+      await driveHandoverService.getMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId
+      });
+      const now = Date.now();
+      const requestedOrigin = typeof req.query.origin === "string" ? req.query.origin.trim().replace(/\/+$/, "") : "";
+      const openerOrigin = isTrustedOpenerOrigin(requestedOrigin, baseUrl) ? requestedOrigin : new URL(baseUrl).origin;
+      const state = crypto38.randomBytes(24).toString("hex");
+      const codeVerifier = crypto38.randomBytes(32).toString("base64url");
+      const codeChallenge = crypto38.createHash("sha256").update(codeVerifier).digest("base64url");
+      await oauthPendingStateStore.save(state, {
+        provider: "google-drive",
+        uid: caller.uid,
+        workspaceId,
+        codeVerifier,
+        redirectUri,
+        openerOrigin,
+        expiresAtMs: now + 10 * 6e4,
+        purpose: roleRaw === "source" ? "drive_handover_source" : "drive_handover_destination",
+        handoverMigrationId: migrationId,
+        handoverRole: roleRaw
+      });
+      const params = new URLSearchParams({
+        client_id: creds.googleClientId,
+        redirect_uri: redirectUri,
+        response_type: "code",
+        scope: "https://www.googleapis.com/auth/drive.file",
+        access_type: "offline",
+        prompt: "consent",
+        include_granted_scopes: "true",
+        state,
+        code_challenge: codeChallenge,
+        code_challenge_method: "S256"
+      });
+      res.status(200).json({
+        ok: true,
+        role: roleRaw,
+        url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`,
+        redirectUri
+      });
+    } catch (err) {
+      if (err instanceof DriveHandoverError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("Drive handover OAuth URL failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to initialize Drive handover OAuth flow." });
+    }
+  });
+  app2.post("/api/workspace/:workspaceId/drive/handover/:migrationId/bind-current-source", authInviteRouteLimiter, async (req, res) => {
+    const authCtx = await authenticateAdminHandoverCaller(req, res).catch((err) => {
+      console.error("Auth bind-current-source failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to verify Drive handover authorization." });
+      return null;
+    });
+    if (!authCtx || !driveHandoverService) return;
+    const { workspaceId, caller } = authCtx;
+    const migrationId = String(req.params.migrationId || "").trim();
+    const parsed = z4.object({
+      sharedDriveId: z4.string().trim().max(256).nullable().optional()
+    }).strict().safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid bind-current-source payload." });
+      return;
+    }
+    try {
+      const { migration } = await driveHandoverService.getMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId
+      });
+      const sharedToken = await googleByosTokenStore.getWorkspaceSharedToken({
+        workspaceId,
+        provider: "google-drive"
+      });
+      if (!sharedToken || !sharedToken.refreshToken) {
+        res.status(404).json({
+          code: "WORKSPACE_DRIVE_TOKEN_NOT_FOUND",
+          error: "No existing workspace Google Drive OAuth connection found. Authorize the source Google account via OAuth instead."
+        });
+        return;
+      }
+      const sourceTokenUid = `${HANDOVER_SOURCE_TOKEN_UID_PREFIX}${migration.id}`;
+      await googleByosTokenStore.saveToken({
+        workspaceId,
+        uid: sourceTokenUid,
+        provider: "google-drive",
+        credentialScope: "user_scoped",
+        email: sharedToken.email,
+        refreshToken: sharedToken.refreshToken,
+        accessToken: sharedToken.accessToken ?? null,
+        accessTokenExpiresAtIso: sharedToken.accessTokenExpiresAtIso ?? null
+      });
+      const tokenRef = googleByosTokenStore.resolveStorageReference ? googleByosTokenStore.resolveStorageReference({
+        workspaceId,
+        uid: sourceTokenUid,
+        provider: "google-drive",
+        credentialScope: "user_scoped"
+      }).reference : `handover:${workspaceId}:${sourceTokenUid}`;
+      const conn = workspaceDriveRepository ? await workspaceDriveRepository.getConnection(workspaceId) : null;
+      const updated = await driveHandoverService.bindAuthorization({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId: migration.id,
+        role: "source",
+        googleAccount: sharedToken.email ?? migration.sourceGoogleAccount,
+        tokenRef,
+        sharedDriveId: parsed.data.sharedDriveId ?? null,
+        sourceRootFolderId: conn?.rootFolderId ?? migration.sourceRootFolderId
+      });
+      res.status(200).json({ ok: true, migration: updated });
+    } catch (err) {
+      if (err instanceof DriveHandoverError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("Bind current source Drive failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to bind workspace source Drive connection." });
+    }
+  });
+  app2.post("/api/workspace/:workspaceId/drive/handover/:migrationId/inventory", authInviteRouteLimiter, async (req, res) => {
+    const authCtx = await authenticateAdminHandoverCaller(req, res).catch((err) => {
+      console.error("Auth Drive handover inventory failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to verify Drive handover authorization." });
+      return null;
+    });
+    if (!authCtx || !driveHandoverService) return;
+    const { workspaceId, caller } = authCtx;
+    const migrationId = String(req.params.migrationId || "").trim();
+    const parsed = z4.object({}).strict().safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: "Unexpected fields in Drive handover inventory request." });
+      return;
+    }
+    try {
+      const { migration } = await driveHandoverService.getMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId
+      });
+      const adapter = buildDriveHandoverAdapterForMigration(migration);
+      const updated = await driveHandoverService.runInventory({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId,
+        adapter,
+        requireOAuthBinding: migration.driveType !== "shared_drive" && migration.driveType !== "unknown"
+      });
+      const full = await driveHandoverService.getMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId
+      });
+      res.status(200).json({ ok: true, migration: updated, items: full.items });
+    } catch (err) {
+      if (err instanceof DriveHandoverError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("Drive handover inventory failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to run Drive handover inventory." });
+    }
+  });
+  app2.post("/api/workspace/:workspaceId/drive/handover/:migrationId/execute", authInviteRouteLimiter, async (req, res) => {
+    const authCtx = await authenticateAdminHandoverCaller(req, res).catch((err) => {
+      console.error("Auth Drive handover execute failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to verify Drive handover authorization." });
+      return null;
+    });
+    if (!authCtx || !driveHandoverService) return;
+    const { workspaceId, caller } = authCtx;
+    const migrationId = String(req.params.migrationId || "").trim();
+    const parsed = z4.object({
+      concurrency: z4.number().int().min(1).max(6).optional()
+    }).strict().safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid execute payload." });
+      return;
+    }
+    try {
+      const { migration } = await driveHandoverService.getMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId
+      });
+      const adapter = buildDriveHandoverAdapterForMigration(migration);
+      const updated = await driveHandoverService.executeTransfers({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId,
+        adapter,
+        concurrency: parsed.data.concurrency,
+        requireOAuthBinding: migration.driveType !== "shared_drive" && migration.driveType !== "unknown"
+      });
+      const full = await driveHandoverService.getMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId
+      });
+      res.status(200).json({ ok: true, migration: updated, items: full.items });
+    } catch (err) {
+      if (err instanceof DriveHandoverError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("Drive handover execute failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to execute Drive handover transfers." });
+    }
+  });
+  app2.post("/api/workspace/:workspaceId/drive/handover/:migrationId/verify", authInviteRouteLimiter, async (req, res) => {
+    const authCtx = await authenticateAdminHandoverCaller(req, res).catch((err) => {
+      console.error("Auth Drive handover verify failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to verify Drive handover authorization." });
+      return null;
+    });
+    if (!authCtx || !driveHandoverService) return;
+    const { workspaceId, caller } = authCtx;
+    const migrationId = String(req.params.migrationId || "").trim();
+    const parsed = z4.object({}).strict().safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: "Unexpected fields in Drive handover verify request." });
+      return;
+    }
+    try {
+      const { migration } = await driveHandoverService.getMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId
+      });
+      const adapter = buildDriveHandoverAdapterForMigration(migration);
+      const updated = await driveHandoverService.verifyTransfers({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId,
+        adapter
+      });
+      const full = await driveHandoverService.getMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId
+      });
+      res.status(200).json({ ok: true, migration: updated, items: full.items });
+    } catch (err) {
+      if (err instanceof DriveHandoverError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("Drive handover verify failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to verify Drive handover integrity." });
+    }
+  });
+  app2.post("/api/workspace/:workspaceId/drive/handover/:migrationId/retry", authInviteRouteLimiter, async (req, res) => {
+    const authCtx = await authenticateAdminHandoverCaller(req, res).catch((err) => {
+      console.error("Auth Drive handover retry failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to verify Drive handover authorization." });
+      return null;
+    });
+    if (!authCtx || !driveHandoverService) return;
+    const { workspaceId, caller } = authCtx;
+    const migrationId = String(req.params.migrationId || "").trim();
+    const parsed = z4.object({
+      concurrency: z4.number().int().min(1).max(6).optional()
+    }).strict().safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid retry payload." });
+      return;
+    }
+    try {
+      const { migration } = await driveHandoverService.getMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId
+      });
+      const adapter = buildDriveHandoverAdapterForMigration(migration);
+      const updated = await driveHandoverService.retryMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId,
+        adapter,
+        concurrency: parsed.data.concurrency,
+        requireOAuthBinding: migration.driveType !== "shared_drive" && migration.driveType !== "unknown"
+      });
+      const full = await driveHandoverService.getMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId
+      });
+      res.status(200).json({ ok: true, migration: updated, items: full.items });
+    } catch (err) {
+      if (err instanceof DriveHandoverError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("Drive handover retry failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to retry Drive handover migration." });
+    }
+  });
+  app2.post("/api/workspace/:workspaceId/drive/handover/:migrationId/cutover", authInviteRouteLimiter, async (req, res) => {
+    const authCtx = await authenticateAdminHandoverCaller(req, res).catch((err) => {
+      console.error("Auth Drive handover cutover failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to verify Drive handover authorization." });
+      return null;
+    });
+    if (!authCtx || !driveHandoverService) return;
+    const { workspaceId, caller } = authCtx;
+    const migrationId = String(req.params.migrationId || "").trim();
+    const parsed = z4.object({}).strict().safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: "Unexpected fields in Drive handover cutover request." });
+      return;
+    }
+    try {
+      const { migration } = await driveHandoverService.getMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId
+      });
+      const destTokenUid = `${HANDOVER_DEST_TOKEN_UID_PREFIX}${migration.id}`;
+      const destToken = await googleByosTokenStore.getToken({ workspaceId, uid: destTokenUid, provider: "google-drive" }).catch(() => null) ?? await googleByosTokenStore.getToken({
+        workspaceId,
+        uid: migration.destinationOwnerUid,
+        provider: "google-drive"
+      }).catch(() => null);
+      const promotedTokenRef = destToken ? googleByosTokenStore.resolveStorageReference ? googleByosTokenStore.resolveStorageReference({
+        workspaceId,
+        uid: migration.destinationOwnerUid,
+        provider: "google-drive",
+        credentialScope: "owner_workspace_shared"
+      }).reference : migration.destinationTokenRef : migration.destinationTokenRef;
+      const cutover = await driveHandoverService.cutoverAndActivate({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId: migration.id,
+        promotedTokenRef
+      });
+      if (migration.handoverKind === "admin_transfer" && destToken && destToken.refreshToken) {
+        await byosCoordinator.commitConnection(workspaceId, "google-drive", {
+          email: destToken.email ?? migration.destinationGoogleAccount,
+          onExclusiveReady: async () => {
+            await googleByosTokenStore.saveToken({
+              workspaceId,
+              uid: migration.destinationOwnerUid,
+              provider: "google-drive",
+              credentialScope: "owner_workspace_shared",
+              email: destToken.email ?? migration.destinationGoogleAccount,
+              refreshToken: destToken.refreshToken,
+              accessToken: destToken.accessToken ?? null,
+              accessTokenExpiresAtIso: destToken.accessTokenExpiresAtIso ?? null
+            });
+          }
+        });
+      } else if (migration.handoverKind === "staff_departure" && postgresExecutor) {
+        await postgresExecutor.query(
+          `UPDATE workspace_member_drive_folders
+             SET access_status = 'revoked', revoked_at = COALESCE(revoked_at, NOW()), updated_at = NOW()
+             WHERE workspace_id = $1 AND user_id = $2`,
+          [workspaceId, migration.sourceOwnerUid]
+        ).catch(() => void 0);
+      }
+      invalidateWorkspaceAccessCache(workspaceId);
+      res.status(200).json({ ok: true, ...cutover });
+    } catch (err) {
+      if (err instanceof DriveHandoverError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("Drive handover cutover failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to execute atomic Drive handover cutover." });
+    }
+  });
+  app2.post("/api/workspace/:workspaceId/staff/depart", authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || "").trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: "Invalid workspaceId format." });
+      return;
+    }
+    const authHeader = req.headers.authorization || "";
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: "Authentication required." });
+      return;
+    }
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
+    if (!caller || !caller.emailVerified) {
+      res.status(403).json({ error: "Verified authentication is required." });
+      return;
+    }
+    if (!staffDepartureDriveService) {
+      res.status(503).json({ error: "Staff departure service requires PostgreSQL." });
+      return;
+    }
+    const schema = z4.object({
+      departingStaffUid: z4.string().trim().min(1).max(128),
+      destinationOwnerUid: z4.string().trim().min(1).max(128).optional(),
+      reason: z4.string().trim().max(120).optional(),
+      startDriveHandover: z4.boolean().optional()
+    }).strict();
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid staff departure payload." });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const pgAccess = await resolveAuthoritativePgAccess(workspaceId, caller.uid);
+      if (pgAccess.knownInPg && !pgAccess.adminAllowed) {
+        res.status(403).json({
+          error: "Forbidden: active Company Admin authority is required to revoke staff members.",
+          code: pgAccess.reason || "COMPANY_ADMIN_REQUIRED"
+        });
+        return;
+      }
+      const result = await staffDepartureDriveService.processStaffDeparture({
+        workspaceId,
+        callerUid: caller.uid,
+        departingStaffUid: parsed.data.departingStaffUid,
+        destinationOwnerUid: parsed.data.destinationOwnerUid,
+        reason: parsed.data.reason,
+        startDriveHandover: parsed.data.startDriveHandover,
+        useRegisteredOutboxHandler: true
+      });
+      syncSseBroker?.disconnectUser(workspaceId, parsed.data.departingStaffUid, "access_revoked");
+      await syncHub?.revokeSseTicketsForUser(workspaceId, parsed.data.departingStaffUid).catch(() => void 0);
+      if (workspaceDriveProvisioner) {
+        await workspaceDriveProvisioner.handleStaffDeparture({ workspaceId, departingUserId: parsed.data.departingStaffUid }).catch(() => void 0);
+      }
+      invalidateMasterDirectoryCache();
+      invalidateWorkspaceAccessCache(workspaceId);
+      invalidateMemberAccessCache(workspaceId, parsed.data.departingStaffUid);
+      invalidateHandoverSnapshotCache(workspaceId);
+      invalidateTeamBillingSyncCache(workspaceId);
+      res.status(200).json({ ok: true, ...result });
+    } catch (err) {
+      if (err instanceof StaffDepartureError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("Staff departure processing failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to process staff departure." });
     }
   });
   app2.get("/api/feedback", authInviteRouteLimiter, async (req, res) => {
@@ -53889,7 +61666,7 @@ async function createApp(options = {}) {
     }
     const session = res.locals.masterSession;
     const targetUid = parsed.data.targetUid || workspaceId;
-    const refId = `gift_${workspaceId}_${Date.now()}_${crypto31.randomBytes(3).toString("hex")}`;
+    const refId = `gift_${workspaceId}_${Date.now()}_${crypto38.randomBytes(3).toString("hex")}`;
     try {
       const result = await aiCreditStore.grantPurchasedCredits({
         workspaceId,
@@ -54392,7 +62169,7 @@ async function createApp(options = {}) {
     const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
     if (!bearerMatch || !bearerMatch[1].trim()) return null;
     const idToken = bearerMatch[1].trim();
-    const caller = await masterTokenVerifier(idToken);
+    const caller = await criticalTokenVerifier(idToken);
     if (!caller || !caller.emailVerified) return null;
     if (caller.status && caller.status !== "active" && !(caller.emailVerified && caller.admin === true)) {
       return null;
@@ -54405,6 +62182,13 @@ async function createApp(options = {}) {
     return { caller, idToken, workspaceId };
   };
   const verifyWorkspaceOwnerCaller = async (caller, workspaceId, idToken) => {
+    const pgAccess = await resolveAuthoritativePgAccess(workspaceId, caller.uid);
+    if (pgAccess.knownInPg) {
+      if (caller.emailVerified && caller.admin === true && workspaceId === caller.uid && !pgAccess.hasPendingTransfer) {
+        return true;
+      }
+      return pgAccess.adminAllowed;
+    }
     if (caller.role === "company_staff" || caller.role === "admin_staff") {
       return false;
     }
@@ -54469,9 +62253,9 @@ async function createApp(options = {}) {
     const now = Date.now();
     const requestedOrigin = typeof req.query.origin === "string" ? req.query.origin.trim().replace(/\/+$/, "") : "";
     const openerOrigin = isTrustedOpenerOrigin(requestedOrigin, baseUrl) ? requestedOrigin : new URL(baseUrl).origin;
-    const state = crypto31.randomBytes(24).toString("hex");
-    const codeVerifier = crypto31.randomBytes(32).toString("base64url");
-    const codeChallenge = crypto31.createHash("sha256").update(codeVerifier).digest("base64url");
+    const state = crypto38.randomBytes(24).toString("hex");
+    const codeVerifier = crypto38.randomBytes(32).toString("base64url");
+    const codeChallenge = crypto38.createHash("sha256").update(codeVerifier).digest("base64url");
     try {
       await oauthPendingStateStore.save(state, {
         provider: "google-drive",
@@ -54613,17 +62397,36 @@ async function createApp(options = {}) {
       } catch {
       }
       const expiresInSec = Number(tokenData.expires_in) || 3500;
+      const isHandoverDestinationOAuth = pending.purpose === "drive_handover_destination";
+      const isHandoverSourceOAuth = pending.purpose === "drive_handover_source";
       let existingStoredToken = null;
       if (!tokenData.refresh_token) {
         try {
-          existingStoredToken = await googleByosTokenStore.getWorkspaceSharedToken({
-            workspaceId: pending.workspaceId,
-            provider: "google-drive"
-          }) ?? await googleByosTokenStore.getToken({
-            workspaceId: pending.workspaceId,
-            uid: pending.uid,
-            provider: "google-drive"
-          });
+          if (isHandoverDestinationOAuth && pending.handoverMigrationId) {
+            existingStoredToken = await googleByosTokenStore.getToken({
+              workspaceId: pending.workspaceId,
+              uid: `${HANDOVER_DEST_TOKEN_UID_PREFIX}${pending.handoverMigrationId}`,
+              provider: "google-drive"
+            });
+          } else if (isHandoverSourceOAuth && pending.handoverMigrationId) {
+            existingStoredToken = await googleByosTokenStore.getToken({
+              workspaceId: pending.workspaceId,
+              uid: `${HANDOVER_SOURCE_TOKEN_UID_PREFIX}${pending.handoverMigrationId}`,
+              provider: "google-drive"
+            }) ?? await googleByosTokenStore.getWorkspaceSharedToken({
+              workspaceId: pending.workspaceId,
+              provider: "google-drive"
+            });
+          } else {
+            existingStoredToken = await googleByosTokenStore.getWorkspaceSharedToken({
+              workspaceId: pending.workspaceId,
+              provider: "google-drive"
+            }) ?? await googleByosTokenStore.getToken({
+              workspaceId: pending.workspaceId,
+              uid: pending.uid,
+              provider: "google-drive"
+            });
+          }
         } catch (credErr) {
           if (credErr instanceof ByosCredentialStoreError && credErr.code === "BYOS_CREDENTIAL_DECRYPT_FAILED") {
             existingStoredToken = null;
@@ -54655,6 +62458,143 @@ async function createApp(options = {}) {
         provider: "google-drive",
         credentialScope: "owner_workspace_shared"
       }).reference : `unknown:${pending.workspaceId}:google-drive`;
+      const sendCallbackOwnershipError = (code2, message) => {
+        res.status(403).type("text/html").send(
+          renderOAuthCallbackHtml(
+            {
+              type: "VEYLO_OAUTH_ERROR",
+              provider: "google-drive",
+              errorCode: code2,
+              error: message
+            },
+            targetOrigin
+          )
+        );
+      };
+      const pgAccess = await resolveAuthoritativePgAccess(pending.workspaceId, pending.uid);
+      if (pgAccess.knownInPg) {
+        if (pgAccess.hasPendingTransfer) {
+          sendCallbackOwnershipError(
+            "ADMIN_TRANSFER_SYNC_PENDING",
+            "Company Admin transfer synchronization is still pending. Complete transfer sync before connecting workspace Google Drive."
+          );
+          return;
+        }
+        if (!pgAccess.adminAllowed) {
+          sendCallbackOwnershipError(
+            pgAccess.reason || "COMPANY_ADMIN_REQUIRED",
+            "Only the active Company Admin may connect or replace the workspace Google Drive connection."
+          );
+          return;
+        }
+      } else {
+        if (hasFirebaseAdminCredentials()) {
+          const fsStatus = await getWorkspaceAccessStatus(pending.workspaceId).catch(() => null);
+          if (fsStatus?.exists && fsStatus.ownerId && fsStatus.ownerId !== pending.uid) {
+            sendCallbackOwnershipError(
+              "COMPANY_ADMIN_REQUIRED",
+              "Only the active Company Admin may connect or replace this workspace Google Drive connection."
+            );
+            return;
+          }
+        }
+        if (handoverPersistenceStore.isConfigured()) {
+          const fsMember = await handoverPersistenceStore.getMember(pending.workspaceId, pending.uid).catch(() => void 0);
+          if (fsMember && (fsMember.role !== "company_admin" || fsMember.status !== "active")) {
+            sendCallbackOwnershipError(
+              "COMPANY_ADMIN_REQUIRED",
+              "Staff or revoked members cannot connect or replace the workspace Google Drive connection."
+            );
+            return;
+          }
+        }
+        const teamMember = teamHubService.getOrSeedWorkspace(pending.workspaceId).members.get(pending.uid);
+        if (teamMember && (teamMember.systemRole !== "company_admin" || teamMember.status !== "active")) {
+          sendCallbackOwnershipError(
+            "COMPANY_ADMIN_REQUIRED",
+            "Only the active Company Admin may connect or replace the workspace Google Drive connection."
+          );
+          return;
+        }
+        if (options.checkWorkspaceMember) {
+          const verdict = await options.checkWorkspaceMember(pending.workspaceId, pending.uid, "").catch(() => "none");
+          if (verdict !== "owner") {
+            sendCallbackOwnershipError(
+              "COMPANY_ADMIN_REQUIRED",
+              "Only the verified workspace owner may connect or replace this Google Drive connection."
+            );
+            return;
+          }
+        }
+        if (pending.workspaceId !== pending.uid) {
+          const fsConfirmedOwner = hasFirebaseAdminCredentials() ? await getWorkspaceAccessStatus(pending.workspaceId).then((s) => Boolean(s.exists && s.ownerId === pending.uid)).catch(() => false) : false;
+          const teamConfirmedOwner = Boolean(
+            teamMember && teamMember.systemRole === "company_admin" && teamMember.status === "active"
+          );
+          const checkMemberConfirmedOwner = options.checkWorkspaceMember ? await options.checkWorkspaceMember(pending.workspaceId, pending.uid, "").catch(() => "none") === "owner" : false;
+          if (!fsConfirmedOwner && !teamConfirmedOwner && !checkMemberConfirmedOwner) {
+            sendCallbackOwnershipError(
+              "WORKSPACE_OWNERSHIP_UNVERIFIED",
+              "Unable to verify Company Admin ownership for this shared workspace."
+            );
+            return;
+          }
+        }
+      }
+      if (isHandoverSourceOAuth || isHandoverDestinationOAuth) {
+        const handoverRole = isHandoverSourceOAuth ? "source" : "destination";
+        const migrationId = String(pending.handoverMigrationId || "").trim();
+        if (!driveHandoverService || !migrationId) {
+          sendCallbackOwnershipError(
+            "HANDOVER_CONTEXT_MISSING",
+            "Drive handover migration context is missing for this OAuth callback."
+          );
+          return;
+        }
+        await ensurePgMigrations();
+        const roleUid = `${handoverRole === "source" ? HANDOVER_SOURCE_TOKEN_UID_PREFIX : HANDOVER_DEST_TOKEN_UID_PREFIX}${migrationId}`;
+        await googleByosTokenStore.saveToken({
+          workspaceId: pending.workspaceId,
+          uid: roleUid,
+          provider: "google-drive",
+          credentialScope: "user_scoped",
+          email: accountEmail,
+          refreshToken: effectiveRefreshToken,
+          accessToken: tokenData.access_token,
+          accessTokenExpiresAtIso: new Date(Date.now() + expiresInSec * 1e3).toISOString()
+        });
+        const boundTokenRef = googleByosTokenStore.resolveStorageReference ? googleByosTokenStore.resolveStorageReference({
+          workspaceId: pending.workspaceId,
+          uid: roleUid,
+          provider: "google-drive",
+          credentialScope: "user_scoped"
+        }).reference : `handover:${pending.workspaceId}:${roleUid}`;
+        await driveHandoverService.bindAuthorization({
+          workspaceId: pending.workspaceId,
+          callerUid: pending.uid,
+          migrationId,
+          role: handoverRole,
+          googleAccount: accountEmail,
+          tokenRef: boundTokenRef
+        });
+        res.status(200).type("text/html").send(
+          renderOAuthCallbackHtml(
+            {
+              type: "VEYLO_OAUTH_SUCCESS",
+              provider: "google-drive",
+              purpose: pending.purpose,
+              handoverMigrationId: migrationId,
+              handoverRole,
+              expiresIn: Number(tokenData.expires_in) || 3500,
+              accountEmail,
+              hasRefreshToken: Boolean(effectiveRefreshToken),
+              verified: true
+            },
+            targetOrigin
+          )
+        );
+        return;
+      }
       await byosCoordinator.commitConnection(pending.workspaceId, "google-drive", {
         email: accountEmail,
         onExclusiveReady: async () => {
@@ -54822,7 +62762,7 @@ async function createApp(options = {}) {
       return;
     }
     const idToken = bearerMatch[1].trim();
-    const caller = await masterTokenVerifier(idToken);
+    const caller = await criticalTokenVerifier(idToken);
     if (!caller) {
       res.status(401).json({ error: "Invalid or expired authentication token." });
       return;
@@ -55331,9 +63271,9 @@ async function createApp(options = {}) {
     const openerOrigin = isTrustedOpenerOrigin(requestedOrigin, baseUrl) ? requestedOrigin : new URL(baseUrl).origin;
     const requestedSenderId = typeof req.query.senderId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(req.query.senderId.trim()) ? req.query.senderId.trim() : void 0;
     const requestedLabel = typeof req.query.label === "string" ? sanitizeExternalText(req.query.label, 120) : void 0;
-    const state = crypto31.randomBytes(24).toString("hex");
-    const codeVerifier = crypto31.randomBytes(32).toString("base64url");
-    const codeChallenge = crypto31.createHash("sha256").update(codeVerifier).digest("base64url");
+    const state = crypto38.randomBytes(24).toString("hex");
+    const codeVerifier = crypto38.randomBytes(32).toString("base64url");
+    const codeChallenge = crypto38.createHash("sha256").update(codeVerifier).digest("base64url");
     pendingGmailSenderStates.set(state, {
       uid: ctx.caller.uid,
       workspaceId: ctx.workspaceId,
@@ -55753,7 +63693,7 @@ async function createApp(options = {}) {
           const hostUid = params.booking.hostUid;
           const hostName = params.booking.hostName || "Host";
           const batchOps = [];
-          const opNonce = `${params.booking.id}_${params.action}_${Date.now()}_${crypto31.randomBytes(3).toString("hex")}`;
+          const opNonce = `${params.booking.id}_${params.action}_${Date.now()}_${crypto38.randomBytes(3).toString("hex")}`;
           const existingCompanyIds = new Set(syntheticSnapshot.companies.map((c) => c.id));
           for (const comp of applied.nextSnapshot.companies) {
             if (comp && !existingCompanyIds.has(comp.id)) {
@@ -55905,7 +63845,7 @@ async function createApp(options = {}) {
         id: `spool_cal_${updatedBooking.id}`,
         workspaceId: params.workspaceId,
         bookingId: updatedBooking.id,
-        payloadSha256: crypto31.createHash("sha256").update(JSON.stringify(updatedBooking)).digest("hex"),
+        payloadSha256: crypto38.createHash("sha256").update(JSON.stringify(updatedBooking)).digest("hex"),
         createLeadDeal: params.createLeadDeal,
         attempts: 0,
         lastError: reason,
@@ -55928,7 +63868,7 @@ async function createApp(options = {}) {
         id: `spool_cal_${updatedBooking.id}`,
         workspaceId: params.workspaceId,
         bookingId: updatedBooking.id,
-        payloadSha256: crypto31.createHash("sha256").update(JSON.stringify(updatedBooking)).digest("hex"),
+        payloadSha256: crypto38.createHash("sha256").update(JSON.stringify(updatedBooking)).digest("hex"),
         createLeadDeal: params.createLeadDeal,
         attempts: 1,
         lastError: errMsg,
@@ -56030,11 +63970,11 @@ ${bodyLines.join("\n")}`,
     }
     const requestedOrigin = typeof req.query.origin === "string" ? req.query.origin.trim().replace(/\/+$/, "") : "";
     const openerOrigin = isTrustedOpenerOrigin(requestedOrigin, baseUrl) ? requestedOrigin : new URL(baseUrl).origin;
-    const state = crypto31.randomBytes(24).toString("hex");
-    const rawNonce = crypto31.randomBytes(24).toString("hex");
-    const nonceHash = crypto31.createHash("sha256").update(rawNonce).digest("hex");
-    const codeVerifier = crypto31.randomBytes(32).toString("base64url");
-    const codeChallenge = crypto31.createHash("sha256").update(codeVerifier).digest("base64url");
+    const state = crypto38.randomBytes(24).toString("hex");
+    const rawNonce = crypto38.randomBytes(24).toString("hex");
+    const nonceHash = crypto38.createHash("sha256").update(rawNonce).digest("hex");
+    const codeVerifier = crypto38.randomBytes(32).toString("base64url");
+    const codeChallenge = crypto38.createHash("sha256").update(codeVerifier).digest("base64url");
     pendingGoogleCalendarStates.set(state, {
       uid: ctx.caller.uid,
       workspaceId: ctx.workspaceId,
@@ -56104,7 +64044,7 @@ ${bodyLines.join("\n")}`,
     const cookies = parseCookies(req.headers.cookie);
     const cookieNonce = cookies[GCAL_NONCE_COOKIE];
     if (cookieNonce) {
-      const actualHash = crypto31.createHash("sha256").update(cookieNonce).digest("hex");
+      const actualHash = crypto38.createHash("sha256").update(cookieNonce).digest("hex");
       if (actualHash !== pending.nonceHash) {
         res.status(403).type("text/html").send(
           renderOAuthCallbackHtml(
@@ -56343,7 +64283,7 @@ ${bodyLines.join("\n")}`,
     }
     const tokenData = await googleCalendarTokenStore.getToken({ workspaceId: ctx.workspaceId, uid: ctx.caller.uid }).catch(() => null);
     const nowIso2 = (/* @__PURE__ */ new Date()).toISOString();
-    const id = typeof body.id === "string" && /^[a-zA-Z0-9_-]{3,80}$/.test(body.id.trim()) ? body.id.trim() : `glink_${Date.now().toString(36)}_${crypto31.randomBytes(4).toString("hex")}`;
+    const id = typeof body.id === "string" && /^[a-zA-Z0-9_-]{3,80}$/.test(body.id.trim()) ? body.id.trim() : `glink_${Date.now().toString(36)}_${crypto38.randomBytes(4).toString("hex")}`;
     const existing = await googleCalendarBookingStore.getBookingLinkById(ctx.workspaceId, id);
     const rawTz = typeof body.timezone === "string" ? body.timezone.trim() : "UTC";
     const timezone = isValidIanaTimezone(rawTz) ? rawTz : "UTC";
@@ -56355,7 +64295,7 @@ ${bodyLines.join("\n")}`,
       id,
       workspaceId: ctx.workspaceId,
       workspaceName: sanitizeExternalText(String(body.workspaceName || ""), 120) || void 0,
-      publicToken: existing?.publicToken || `bk_${crypto31.randomBytes(12).toString("base64url")}`,
+      publicToken: existing?.publicToken || `bk_${crypto38.randomBytes(12).toString("base64url")}`,
       slug: sanitizeExternalText(String(body.slug || ""), 80).toLowerCase().replace(/[^a-z0-9-]+/g, "-") || `meet-${Date.now().toString(36)}`,
       title,
       description: sanitizeExternalText(String(body.description || ""), 500),
@@ -56474,7 +64414,7 @@ ${bodyLines.join("\n")}`,
     }
     const saved = await googleCalendarBookingStore.upsertBookingLink({
       ...existing,
-      publicToken: `bk_${crypto31.randomBytes(12).toString("base64url")}`,
+      publicToken: `bk_${crypto38.randomBytes(12).toString("base64url")}`,
       updatedAtIso: (/* @__PURE__ */ new Date()).toISOString()
     });
     if (syncHub) {
@@ -56923,7 +64863,7 @@ ${bodyLines.join("\n")}`,
             "Sorry \u2014 that time slot was just booked or became unavailable. Please select another time."
           );
         }
-        const rawManageToken = `mgt_${crypto31.randomBytes(20).toString("base64url")}`;
+        const rawManageToken = `mgt_${crypto38.randomBytes(20).toString("base64url")}`;
         const manageUrl = `${baseUrl}/booking/manage/${encodeURIComponent(rawManageToken)}`;
         const eventSummary = `${link.title} \xB7 ${guestName}`;
         const eventDescription = [
@@ -56946,7 +64886,7 @@ ${bodyLines.join("\n")}`,
             effectiveEnableMeet = false;
           }
         }
-        const stableConferenceRequestId = effectiveEnableMeet ? `veylo_meet_${crypto31.randomBytes(12).toString("hex")}` : void 0;
+        const stableConferenceRequestId = effectiveEnableMeet ? `veylo_meet_${crypto38.randomBytes(12).toString("hex")}` : void 0;
         const eventResult = await createGoogleCalendarEventWithMeet({
           accessToken,
           calendarId: targetCalendarId,
@@ -56973,7 +64913,7 @@ ${bodyLines.join("\n")}`,
           }
         }
         const bookingRecord = {
-          id: `gbook_${Date.now().toString(36)}_${crypto31.randomBytes(4).toString("hex")}`,
+          id: `gbook_${Date.now().toString(36)}_${crypto38.randomBytes(4).toString("hex")}`,
           workspaceId: link.workspaceId,
           bookingLinkId: link.id,
           bookingLinkTitle: link.title,
@@ -58278,12 +66218,12 @@ ${bodyLines.join("\n")}`,
         ...result
       });
     } catch (err) {
-      if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError || err instanceof DriveFolderRepairError) {
+      if (err instanceof DriveDeleteProtectedError || err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError || err instanceof DriveFolderRepairError) {
         res.status(err.status).json({ code: err.code, error: err.message });
         return;
       }
       if (err instanceof ByosTransportError) {
-        const status = err.code === "auth_expired" ? 401 : err.code === "conflict" ? 409 : 502;
+        const status = err.code === "auth_expired" ? 401 : err.code === "permission_denied" ? 403 : err.code === "rate_limited" ? 429 : err.code === "conflict" ? 409 : 502;
         res.status(status).json({ code: err.code, error: err.message });
         return;
       }
@@ -58324,7 +66264,7 @@ ${bodyLines.join("\n")}`,
       return null;
     }
     const idToken = bearerMatch[1].trim();
-    const caller = await masterTokenVerifier(idToken);
+    const caller = await criticalTokenVerifier(idToken);
     if (!caller || !caller.emailVerified) {
       res.status(401).json({ error: "Verified authentication token is required." });
       return null;
@@ -58469,7 +66409,10 @@ ${bodyLines.join("\n")}`,
       return null;
     }
     const idToken = bearerMatch[1].trim();
-    const caller = await masterTokenVerifier(idToken);
+    const useCriticalCheck = Boolean(
+      opts.requireCompanyAdmin || req.path.includes("/team/") || req.path.includes("/byos/")
+    );
+    const caller = await (useCriticalCheck ? criticalTokenVerifier : masterTokenVerifier)(idToken);
     if (!caller) {
       res.status(401).json({ error: "Invalid or expired authentication token." });
       return null;
@@ -58487,28 +66430,30 @@ ${bodyLines.join("\n")}`,
       res.status(403).json({ error: "Forbidden: platform support staff cannot access tenant CRM data." });
       return null;
     }
-    const hasMemberAccess = await verifyWorkspaceMemberAccess(caller, workspaceId, idToken);
+    const pgAccess = await resolveAuthoritativePgAccess(workspaceId, caller.uid);
+    const hasMemberAccess = pgAccess.knownInPg ? isMaster || pgAccess.memberAllowed : await verifyWorkspaceMemberAccess(caller, workspaceId, idToken);
     if (!hasMemberAccess && !isMaster) {
       res.status(403).json({ error: "Forbidden: workspace access denied." });
       return null;
     }
     if (opts.requireCompanyAdmin && !isMaster) {
       let authorizedCompanyAdmin = false;
-      if (caller.role !== "company_staff" && caller.role !== "admin_staff") {
-        if (caller.role === "company_admin" && (!caller.companyId || caller.companyId === workspaceId)) {
-          authorizedCompanyAdmin = true;
-        } else {
-          authorizedCompanyAdmin = await verifyWorkspaceOwnerCaller(caller, workspaceId, idToken);
-        }
-      }
-      if (!authorizedCompanyAdmin && caller.role !== "admin_staff") {
-        const liveMember = teamHubService.getOrSeedWorkspace(workspaceId).members.get(caller.uid);
-        if (liveMember && liveMember.status === "active" && liveMember.systemRole === "company_admin") {
-          authorizedCompanyAdmin = true;
+      if (pgAccess.knownInPg) {
+        authorizedCompanyAdmin = pgAccess.adminAllowed;
+      } else {
+        authorizedCompanyAdmin = await verifyWorkspaceOwnerCaller(caller, workspaceId, idToken);
+        if (!authorizedCompanyAdmin && caller.role !== "company_staff" && caller.role !== "admin_staff") {
+          const liveMember = teamHubService.getOrSeedWorkspace(workspaceId).members.get(caller.uid);
+          if (liveMember && liveMember.status === "active" && liveMember.systemRole === "company_admin") {
+            authorizedCompanyAdmin = true;
+          }
         }
       }
       if (!authorizedCompanyAdmin) {
-        res.status(403).json({ error: "Forbidden: only Company Admins may perform this action." });
+        res.status(403).json({
+          error: "Forbidden: only Company Admins may perform this action.",
+          ...pgAccess.reason ? { code: pgAccess.reason } : {}
+        });
         return null;
       }
     }
@@ -58526,7 +66471,7 @@ ${bodyLines.join("\n")}`,
         return null;
       }
     }
-    const role = isMaster ? "master_admin" : caller.role === "company_staff" ? "company_staff" : "company_admin";
+    const role = isMaster ? "master_admin" : pgAccess.knownInPg ? pgAccess.adminAllowed ? "company_admin" : "company_staff" : caller.role === "company_staff" ? "company_staff" : "company_admin";
     return {
       caller,
       idToken,
@@ -59357,6 +67302,65 @@ View details in Veylo CRM.`,
     }
     try {
       await teamHubService.hydrateWorkspace(workspaceId);
+      let pgDepartureResult = null;
+      if (workspaceLifecycleService) {
+        await ensurePgMigrations();
+        const [pgWs, pgMem, pgCallerMem] = await Promise.all([
+          workspaceLifecycleService.getWorkspace(workspaceId).catch(() => null),
+          workspaceLifecycleService.getMembership(workspaceId, memberUid).catch(() => null),
+          workspaceLifecycleService.getMembership(workspaceId, auth2.caller.uid).catch(() => null)
+        ]);
+        if (pgWs) {
+          teamHubService.syncWorkspaceBilling(workspaceId, {
+            ownerId: pgWs.companyAdminUid
+          });
+        }
+        const seedPgMember = (m, fallbackStatus) => {
+          const wsState = teamHubService.getOrSeedWorkspace(workspaceId);
+          if (!wsState.members.has(m.userId)) {
+            teamHubService.applyAuthoritativeHandoverMemberState(workspaceId, {
+              uid: m.userId,
+              email: m.email,
+              displayName: m.displayName,
+              workspaceId,
+              companyId: workspaceId,
+              role: m.role,
+              status: fallbackStatus ?? m.status,
+              handoverPending: false,
+              handoverOperationId: null,
+              handoverStage: null,
+              handoverReason: null,
+              handoverSuspendedAt: null,
+              handoverSuspendedByUid: null,
+              handoverReplacementUid: null,
+              handoverCompletedAt: null,
+              handoverCompletedByUid: null,
+              updatedAt: m.updatedAt
+            });
+          }
+        };
+        if (pgCallerMem) {
+          seedPgMember(pgCallerMem);
+        }
+        if (pgMem) {
+          seedPgMember(pgMem, pgMem.status);
+        }
+        if (parsed.data.status === "revoked" && staffDepartureDriveService && pgMem) {
+          pgDepartureResult = await staffDepartureDriveService.processStaffDeparture({
+            workspaceId,
+            callerUid: auth2.caller.uid,
+            departingStaffUid: memberUid,
+            useRegisteredOutboxHandler: true
+          });
+        } else if (parsed.data.status === "revoked" && !pgMem && isExternalStaffRevokeConfigured && billingStore.revokeWorkspaceMemberExternalAccess) {
+          await billingStore.revokeWorkspaceMemberExternalAccess({
+            workspaceId,
+            memberUid,
+            actorUid: auth2.caller.uid,
+            reason: "revoked_from_team_hub"
+          });
+        }
+      }
       const member = teamHubService.updateMember(workspaceId, auth2.teamCaller, memberUid, parsed.data);
       const persisted = await teamHubService.persistWorkspace(workspaceId);
       invalidateMemberAccessCache(workspaceId, memberUid);
@@ -59374,8 +67378,29 @@ View details in Veylo CRM.`,
       } else if (parsed.data.customRoleId !== void 0 || parsed.data.status !== void 0) {
         syncSseBroker?.disconnectUser(workspaceId, memberUid, "permissions_changed");
       }
-      res.json({ ok: true, member, persistenceMode: persisted.mode });
+      res.json({
+        ok: true,
+        member,
+        persistenceMode: persisted.mode,
+        ...pgDepartureResult ? {
+          departureId: pgDepartureResult.departureId,
+          departureSyncStatus: pgDepartureResult.departureSyncStatus,
+          seatReleased: pgDepartureResult.seatReleased
+        } : {}
+      });
     } catch (err) {
+      if (err instanceof ExternalAuthoritySyncError) {
+        res.status(err.status).json({
+          error: err.message,
+          code: err.code || "EXTERNAL_SYNC_FAILED",
+          retryable: err.retryable
+        });
+        return;
+      }
+      if (err instanceof StaffDepartureError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
       handleTeamRouteError(res, err, "Unable to update team member.");
     }
   });
@@ -60336,7 +68361,7 @@ View details in Veylo CRM.`,
       return null;
     }
     const idToken = bearerMatch[1].trim();
-    const caller = await masterTokenVerifier(idToken);
+    const caller = await criticalTokenVerifier(idToken);
     if (!caller) {
       res.status(401).json({ error: "Invalid or expired authentication token." });
       return null;
@@ -60349,15 +68374,13 @@ View details in Veylo CRM.`,
       res.status(403).json({ error: "Account is suspended or inactive." });
       return null;
     }
-    const isOwnerOrAdminClaim = caller.role !== "company_staff" && caller.role !== "admin_staff" && (workspaceId === caller.uid || caller.companyId === workspaceId && caller.role === "company_admin" || Boolean(caller.emailVerified && caller.admin === true));
-    let isAdmin = isOwnerOrAdminClaim;
-    if (!isAdmin && caller.role !== "company_staff" && caller.role !== "admin_staff") {
-      const hasMember = await verifyWorkspaceMemberAccess(caller, workspaceId, idToken);
-      isAdmin = hasMember;
-    }
+    const isMaster = Boolean(caller.emailVerified && caller.admin === true);
+    const pgAccess = await resolveAuthoritativePgAccess(workspaceId, caller.uid);
+    const isAdmin = isMaster ? true : pgAccess.knownInPg ? pgAccess.adminAllowed : await verifyWorkspaceOwnerCaller(caller, workspaceId, idToken);
     if (!isAdmin) {
       res.status(403).json({
-        error: "Forbidden: only Company Admins can configure or trigger outbound webhooks."
+        error: "Forbidden: only Company Admins can configure or trigger outbound webhooks.",
+        ...pgAccess.reason ? { code: pgAccess.reason } : {}
       });
       return null;
     }
@@ -61635,12 +69658,161 @@ View details in Veylo CRM.`,
       }
       res.status(200).json({ ok: true, ...result, manifestVersionToken: null });
     } catch (err) {
-      if (err instanceof DriveIdentityError || err instanceof WorkspaceDriveAccessError || err instanceof ByosBrokerError) {
+      if (err instanceof DriveDeleteProtectedError || err instanceof DriveIdentityError || err instanceof WorkspaceDriveAccessError || err instanceof ByosBrokerError) {
         res.status(err.status).json({ code: err.code, error: err.message });
         return;
       }
       res.status(500).json({
         error: redactSecretsForLog(err instanceof Error ? err.message : "Unable to delete Drive file.")
+      });
+    }
+  });
+  const driveProtectionUpdateSchema = z4.object({
+    allowCustomerDriveDelete: z4.boolean().nullable()
+  }).strict();
+  app2.get("/api/byos/:workspaceId/drive/protection", async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || "").trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: "Invalid workspaceId format." });
+      return;
+    }
+    const auth2 = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireCompanyAdmin: false,
+      requireActivePass: false
+    });
+    if (!auth2) return;
+    try {
+      const policy = await resolveWorkspaceDriveDeletePolicy(workspaceId);
+      let accessToken = null;
+      let inspectFolderId = null;
+      try {
+        const conn = workspaceDriveRepositoryRef ? await workspaceDriveRepositoryRef.getConnection(workspaceId) : null;
+        inspectFolderId = conn?.workspaceRootFolderId || conn?.rootFolderId || null;
+        if (inspectFolderId) {
+          const tokenCtx = await serverByosBroker.getValidGoogleAccessToken(workspaceId);
+          accessToken = tokenCtx.accessToken;
+        }
+      } catch {
+      }
+      const capabilities = await inspectGoogleDrivePermissionCapabilities({
+        accessToken,
+        folderId: inspectFolderId,
+        effectiveAllowCustomerDelete: policy.effectiveAllowCustomerDelete,
+        fetchImpl: oauthFetchImpl
+      });
+      res.status(200).json({
+        ok: true,
+        workspaceId,
+        ...policy,
+        protectedResourceTypes: PROTECTED_DRIVE_RESOURCE_TYPES,
+        explanation: DRIVE_PROTECTION_EXPLANATION,
+        capabilities
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: redactSecretsForLog(
+          err instanceof Error ? err.message : "Unable to load Google Drive protection policy."
+        )
+      });
+    }
+  });
+  app2.put("/api/byos/:workspaceId/drive/protection", workspaceWriteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || "").trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: "Invalid workspaceId format." });
+      return;
+    }
+    const auth2 = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireCompanyAdmin: true,
+      requireActivePass: false
+    });
+    if (!auth2) return;
+    const parsed = driveProtectionUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: "Invalid request body. Expected { allowCustomerDriveDelete: boolean | null }."
+      });
+      return;
+    }
+    if (!postgresSyncHub) {
+      res.status(503).json({
+        code: "POSTGRES_SYNC_UNAVAILABLE",
+        error: "PostgreSQL is not configured on this server to store workspace settings."
+      });
+      return;
+    }
+    try {
+      const latest = await postgresSyncHub.getLatestWorkspaceSettingsRecord(workspaceId);
+      const recordId = latest?.recordId || workspaceId;
+      const nextData = {
+        ...latest?.data || {},
+        id: recordId,
+        allowCustomerDriveDelete: parsed.data.allowCustomerDriveDelete,
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      const commitRes = await postgresSyncHub.commitOperation({
+        workspaceId,
+        operationId: `op_drive_protection_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        actorUid: auth2.caller.uid,
+        actorName: auth2.teamCaller.displayName || auth2.caller.displayName || auth2.caller.email || "Admin",
+        module: "workspace",
+        recordId,
+        opType: "update",
+        baseRevision: latest?.currentRevision || 0,
+        payload: nextData,
+        changedFields: ["allowCustomerDriveDelete", "updatedAt"]
+      });
+      if (commitRes.status === "accepted") {
+        syncSseBroker?.publishOperation(commitRes.operation, "all");
+      } else if (commitRes.status === "conflict") {
+        res.status(409).json({
+          code: "WORKSPACE_SETTINGS_CONFLICT",
+          error: "Workspace settings were updated concurrently. Please retry."
+        });
+        return;
+      }
+      const policy = resolveEffectiveDriveDeletePolicy({
+        workspaceOverride: parsed.data.allowCustomerDriveDelete
+      });
+      logDriveProtectionEvent("[stage2-drive-protection]", {
+        workspaceId,
+        resourceType: "workspace_policy",
+        operation: "updateDriveProtectionPolicy",
+        result: policy.effectiveAllowCustomerDelete ? "customer_delete_enabled" : "customer_delete_disabled",
+        reason: parsed.data.allowCustomerDriveDelete === null ? "reset_to_env_default" : `admin_override_${parsed.data.allowCustomerDriveDelete}`,
+        policySource: policy.effectiveSource,
+        actorUid: auth2.caller.uid
+      });
+      let accessToken = null;
+      let inspectFolderId = null;
+      try {
+        const conn = workspaceDriveRepositoryRef ? await workspaceDriveRepositoryRef.getConnection(workspaceId) : null;
+        inspectFolderId = conn?.workspaceRootFolderId || conn?.rootFolderId || null;
+        if (inspectFolderId) {
+          const tokenCtx = await serverByosBroker.getValidGoogleAccessToken(workspaceId);
+          accessToken = tokenCtx.accessToken;
+        }
+      } catch {
+      }
+      const capabilities = await inspectGoogleDrivePermissionCapabilities({
+        accessToken,
+        folderId: inspectFolderId,
+        effectiveAllowCustomerDelete: policy.effectiveAllowCustomerDelete,
+        fetchImpl: oauthFetchImpl
+      });
+      res.status(200).json({
+        ok: true,
+        workspaceId,
+        ...policy,
+        protectedResourceTypes: PROTECTED_DRIVE_RESOURCE_TYPES,
+        explanation: DRIVE_PROTECTION_EXPLANATION,
+        capabilities
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: redactSecretsForLog(
+          err instanceof Error ? err.message : "Unable to update Google Drive protection policy."
+        )
       });
     }
   });
@@ -61883,6 +70055,10 @@ async function startServer() {
     const stage2SyncRef = app2.locals.stage2DriveSyncEngine;
     if (stage2SyncRef) {
       stage2SyncRef.stopBackgroundScheduler();
+    }
+    const authorityOutboxRef = app2.locals.workspaceAuthorityOutboxService;
+    if (authorityOutboxRef) {
+      authorityOutboxRef.stopBackgroundScheduler();
     }
     const sseBrokerRef = app2.locals.syncSseBroker;
     if (sseBrokerRef) {

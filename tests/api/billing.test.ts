@@ -879,12 +879,14 @@ function signWebhook(secretKey: Buffer, id: string, timestamp: string, rawBody: 
 
 describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded Seat Enforcement', () => {
   const verifyToken = async (token: string) => {
+    const recentAuthTime = Math.floor(Date.now() / 1000) - 60;
     if (token === 'admin-verified') {
       return {
         uid: 'admin_1',
         email: 'owner@acme.com',
         emailVerified: true,
         role: 'company_admin' as const,
+        authTime: recentAuthTime,
       };
     }
     if (token === 'staff-verified') {
@@ -893,6 +895,7 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
         email: 'rep@acme.com',
         emailVerified: true,
         role: 'company_staff' as const,
+        authTime: recentAuthTime,
       };
     }
     if (token === 'admin-unverified') {

@@ -200,8 +200,12 @@ export function isValidEmailAddress(email: string): boolean {
 export async function validatePublicSmtpHost(
   rawHostInput: string,
   port: number,
-  dnsLookupFn: (host: string) => Promise<Array<{ address: string; family: number }>> = (host) =>
-    dns.lookup(host, { all: true })
+  dnsLookupFn: (host: string) => Promise<Array<{ address: string; family: number }>> = (host) => {
+    const d = (dns as any).default || dns;
+    const fn = d?.lookup || (dns as any).lookup;
+    if (typeof fn === 'function') return fn(host, { all: true });
+    throw new Error('DNS lookup unavailable');
+  }
 ): Promise<string> {
   const rawHost = rawHostInput.trim().toLowerCase();
   if (!rawHost || rawHost.length > 253 || /[\s/\\@:]/.test(rawHost)) {

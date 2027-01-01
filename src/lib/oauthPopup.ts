@@ -17,6 +17,8 @@ export interface LaunchOAuthPopupOptions {
   workspaceId?: string;
   senderId?: string;
   label?: string;
+  handoverMigrationId?: string;
+  handoverRole?: 'source' | 'destination';
 }
 
 export interface OAuthAvailabilityConfig {
@@ -117,11 +119,16 @@ export async function launchOAuthPopup(
       options.workspaceId ? { 'X-Workspace-Id': options.workspaceId } : {}
     );
     const authUrlEndpoint =
-      provider === 'google-drive'
-        ? `/api/byos/google/auth-url?${qs.toString()}`
-        : provider === 'gmail-sender'
-          ? `/api/email/senders/gmail/auth-url?${qs.toString()}`
-          : `/api/calendar/google/auth-url?${qs.toString()}`;
+      provider === 'google-drive' &&
+      options.handoverMigrationId &&
+      options.handoverRole &&
+      options.workspaceId
+        ? `/api/workspace/${encodeURIComponent(options.workspaceId)}/drive/handover/${encodeURIComponent(options.handoverMigrationId)}/oauth-url?role=${encodeURIComponent(options.handoverRole)}&origin=${encodeURIComponent(window.location.origin)}`
+        : provider === 'google-drive'
+          ? `/api/byos/google/auth-url?${qs.toString()}`
+          : provider === 'gmail-sender'
+            ? `/api/email/senders/gmail/auth-url?${qs.toString()}`
+            : `/api/calendar/google/auth-url?${qs.toString()}`;
     const resp = await fetch(authUrlEndpoint, {
       headers,
     });
@@ -210,6 +217,38 @@ export async function launchOAuthPopup(
         const headers = await getAuthRequestHeaders(
           options.workspaceId ? { 'X-Workspace-Id': options.workspaceId } : {}
         );
+        if (options.handoverMigrationId && options.handoverRole && options.workspaceId) {
+          const migResp = await fetch(
+            `/api/workspace/${encodeURIComponent(options.workspaceId)}/drive/handover/${encodeURIComponent(options.handoverMigrationId)}`,
+            { headers }
+          );
+          const migJson = (await migResp.json().catch(() => null)) as {
+            migration?: {
+              sourceAuthorizedAt?: string | null;
+              destinationAuthorizedAt?: string | null;
+              sourceGoogleAccount?: string | null;
+              destinationGoogleAccount?: string | null;
+            };
+          } | null;
+          const m = migJson?.migration;
+          const authorized =
+            options.handoverRole === 'source'
+              ? Boolean(m?.sourceAuthorizedAt)
+              : Boolean(m?.destinationAuthorizedAt);
+          if (migResp.ok && authorized) {
+            resolve({
+              provider,
+              accessToken: 'server_managed',
+              expiresIn: 3500,
+              accountEmail:
+                options.handoverRole === 'source'
+                  ? m?.sourceGoogleAccount ?? null
+                  : m?.destinationGoogleAccount ?? null,
+              senderId: null,
+            });
+            return;
+          }
+        }
         const qs = options.workspaceId
           ? `?workspaceId=${encodeURIComponent(options.workspaceId)}`
           : '';

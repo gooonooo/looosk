@@ -10,6 +10,9 @@ export interface PendingOAuthStateRecord {
   redirectUri: string;
   openerOrigin: string;
   expiresAtMs: number;
+  purpose?: 'workspace_connect' | 'drive_handover_source' | 'drive_handover_destination';
+  handoverMigrationId?: string;
+  handoverRole?: 'source' | 'destination';
 }
 
 export class OAuthStateStoreError extends Error {
@@ -114,8 +117,11 @@ export function createOAuthPendingStateStore(options: {
             code_verifier,
             redirect_uri,
             opener_origin,
-            expires_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz)`,
+            expires_at,
+            purpose,
+            handover_migration_id,
+            handover_role
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $9, $10, $11)`,
           [
             stateHash,
             record.provider,
@@ -125,6 +131,9 @@ export function createOAuthPendingStateStore(options: {
             record.redirectUri,
             record.openerOrigin,
             expiresAtIso,
+            record.purpose ?? 'workspace_connect',
+            record.handoverMigrationId ?? null,
+            record.handoverRole ?? null,
           ]
         );
         // Opportunistic cleanup of expired states
@@ -144,7 +153,8 @@ export function createOAuthPendingStateStore(options: {
            WHERE state_hash = $1
              AND consumed_at IS NULL
              AND expires_at > NOW()
-           RETURNING provider, uid, workspace_id, code_verifier, redirect_uri, opener_origin, expires_at`,
+           RETURNING provider, uid, workspace_id, code_verifier, redirect_uri, opener_origin, expires_at,
+                     purpose, handover_migration_id, handover_role`,
           [stateHash]
         );
         const row = res.rows[0];
@@ -160,6 +170,9 @@ export function createOAuthPendingStateStore(options: {
             row.expires_at instanceof Date
               ? row.expires_at.getTime()
               : Date.parse(String(row.expires_at)),
+          purpose: (row.purpose ? String(row.purpose) : 'workspace_connect') as PendingOAuthStateRecord['purpose'],
+          handoverMigrationId: row.handover_migration_id ? String(row.handover_migration_id) : undefined,
+          handoverRole: row.handover_role ? (String(row.handover_role) as 'source' | 'destination') : undefined,
         };
       },
     };

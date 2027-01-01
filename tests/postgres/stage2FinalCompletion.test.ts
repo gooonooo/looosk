@@ -776,7 +776,38 @@ describe('Stage 2 Final Completion & Verification Regressions', () => {
     const updatedFileMeta = await repo.getDriveFileById(wsId, driveFileId);
     expect(updatedFileMeta?.ownerUid).toBe(staff2Uid);
 
-    // 6. Delete file removes Drive entry, commits delete op, and publishes SSE
+    // 6. By default (VEYLO_DRIVE_ALLOW_CUSTOMER_DELETE unset/false), Drive DELETE is blocked
+    const getProt = await request(app)
+      .get(`/api/byos/${wsId}/drive/protection`)
+      .set('Authorization', 'Bearer staff2-tok');
+    expect(getProt.status).toBe(200);
+    expect(getProt.body.effectiveAllowCustomerDelete).toBe(false);
+
+    const blockedDelRes = await request(app)
+      .delete(`/api/byos/${wsId}/drive/files/${driveFileId}`)
+      .set('Authorization', 'Bearer staff2-tok');
+    expect(blockedDelRes.status).toBe(403);
+    expect(blockedDelRes.body.code).toBe('DRIVE_DELETE_DISABLED');
+    const stillPresentHead = await syncHub.getRecordByKey(wsId, 'fileLinks', driveFileId);
+    expect(stillPresentHead?.isDeleted).toBe(false);
+
+    // Staff cannot modify workspace Google Drive Protection policy
+    const staffPutProt = await request(app)
+      .put(`/api/byos/${wsId}/drive/protection`)
+      .set('Authorization', 'Bearer staff2-tok')
+      .send({ allowCustomerDriveDelete: true });
+    expect(staffPutProt.status).toBe(403);
+
+    // Company Admin enables customer delete via persisted PG workspace override
+    const adminPutProt = await request(app)
+      .put(`/api/byos/${wsId}/drive/protection`)
+      .set('Authorization', 'Bearer owner-tok')
+      .send({ allowCustomerDriveDelete: true });
+    expect(adminPutProt.status).toBe(200);
+    expect(adminPutProt.body.effectiveAllowCustomerDelete).toBe(true);
+    expect(adminPutProt.body.effectiveSource).toBe('workspace_override');
+
+    // Now authorized delete removes Drive entry, commits delete op, and publishes SSE
     const delRes = await request(app)
       .delete(`/api/byos/${wsId}/drive/files/${driveFileId}`)
       .set('Authorization', 'Bearer staff2-tok');

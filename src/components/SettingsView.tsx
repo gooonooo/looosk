@@ -36,6 +36,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { CrmActions } from '../hooks/useCrmData';
+import { GoogleAuthProvider, reauthenticateWithPopup } from 'firebase/auth';
 import { auth } from '../lib/firebase';
 import { getAuthRequestHeaders } from '../lib/authHeaders';
 import {
@@ -409,12 +410,441 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [visibilityError, setVisibilityError] = useState<string | null>(null);
   const [savingVisibility, setSavingVisibility] = useState(false);
 
-  // Company Admin Ownership Transfer state
+  // Company Admin Ownership Transfer (Two-Step Initiate -> Confirm -> Sync Complete)
   const [transferCandidate, setTransferCandidate] = useState<WorkspaceMember | null>(null);
+  const [transferStep, setTransferStep] = useState<'readiness' | 'initiated' | 'sync_pending'>('readiness');
   const [transferConfirmText, setTransferConfirmText] = useState('');
   const [transferringOwnership, setTransferringOwnership] = useState(false);
+  const [transferRequiresReauth, setTransferRequiresReauth] = useState(false);
+  const [transferReauthenticating, setTransferReauthenticating] = useState(false);
+  const [transferRetryingSync, setTransferRetryingSync] = useState(false);
   const [transferError, setTransferError] = useState<string | null>(null);
+  const [transferErrorCode, setTransferErrorCode] = useState<string | null>(null);
   const [transferNotice, setTransferNotice] = useState<string | null>(null);
+  const [transferReadiness, setTransferReadiness] = useState<{
+    loading: boolean;
+    eligible?: boolean;
+    driveType?: string;
+    readinessStatus?: string;
+    oauthReauthorizationRequired?: boolean;
+    warnings?: string[];
+    blockers?: string[];
+    activeTransferId?: string | null;
+  } | null>(null);
+  const [transferSession, setTransferSession] = useState<{
+    transferId: string;
+    confirmToken: string;
+    confirmTokenExpiresAt: string | null;
+    status: string;
+    firestoreSyncStatus: string;
+    failureCode?: string | null;
+    failureDetail?: string | null;
+    retryCount?: number;
+    nextRetryAt?: string | null;
+    proposedAdminUid: string;
+  } | null>(null);
+
+  // Google Drive BYOS Handover & Migration state
+  type DriveHandoverMigrationView = {
+    id: string;
+    handoverKind: 'admin_transfer' | 'staff_departure';
+    sourceOwnerUid: string;
+    destinationOwnerUid: string;
+    driveType: 'my_drive_personal' | 'my_drive_workspace' | 'shared_drive' | 'unknown';
+    status: string;
+    sourceRootFolderId: string | null;
+    destinationRootFolderId: string | null;
+    sharedDriveId: string | null;
+    sourceGoogleAccount: string | null;
+    destinationGoogleAccount: string | null;
+    sourceAuthorizedAt: string | null;
+    destinationAuthorizedAt: string | null;
+    estimatedSizeBytes: number;
+    totalDiscoveredFolders: number;
+    totalDiscoveredFiles: number;
+    ownershipTransfersRequested: number;
+    ownershipTransfersAccepted: number;
+    filesCopied: number;
+    filesVerified: number;
+    filesSkipped: number;
+    filesFailed: number;
+    lastErrorCode: string | null;
+    lastErrorMessage: string | null;
+  };
+  type DriveHandoverItemView = {
+    sourceDriveId: string;
+    destinationDriveId: string | null;
+    sourceName: string;
+    itemKind: 'folder' | 'file';
+    transferStrategy: string;
+    status: string;
+    errorCode: string | null;
+    errorMessage: string | null;
+  };
+  const [handoverKind, setHandoverKind] = useState<'admin_transfer' | 'staff_departure'>('admin_transfer');
+  const [handoverDriveType, setHandoverDriveType] = useState<'my_drive_personal' | 'my_drive_workspace' | 'shared_drive'>('my_drive_personal');
+  const [handoverSourceUid, setHandoverSourceUid] = useState<string>(accessContext?.uid || workspace?.ownerId || '');
+  const [handoverDestUid, setHandoverDestUid] = useState<string>('');
+  const [handoverSharedDriveId, setHandoverSharedDriveId] = useState<string>('');
+  const [handoverMigration, setHandoverMigration] = useState<DriveHandoverMigrationView | null>(null);
+  const [handoverItems, setHandoverItems] = useState<DriveHandoverItemView[]>([]);
+  const [handoverBusyStep, setHandoverBusyStep] = useState<string | null>(null);
+  const [handoverError, setHandoverError] = useState<string | null>(null);
+  const [handoverSuccessNotice, setHandoverSuccessNotice] = useState<string | null>(null);
+
+  const resetTransferModalState = () => {
+    setTransferStep('readiness');
+    setTransferConfirmText('');
+    setTransferError(null);
+    setTransferErrorCode(null);
+    setTransferRequiresReauth(false);
+    setTransferSession(null);
+    setTransferReadiness(null);
+  };
+
+  const loadTransferReadiness = async (proposedAdminUid: string) => {
+    if (isDemoMode || !workspace?.id) return;
+    setTransferReadiness({ loading: true });
+    try {
+      const headers = await getAuthRequestHeaders();
+      const resp = await fetch(
+        `/api/workspace/${encodeURIComponent(workspace.id)}/admin/transfer/readiness?proposedAdminUid=${encodeURIComponent(proposedAdminUid)}`,
+        { headers }
+      );
+      const json = (await resp.json().catch(() => null)) as {
+        error?: string;
+        eligible?: boolean;
+        blockers?: string[];
+        activeTransferId?: string | null;
+        drive?: {
+          driveType?: string;
+          readinessStatus?: string;
+          oauthReauthorizationRequired?: boolean;
+          warnings?: string[];
+        };
+      } | null;
+      if (!resp.ok || !json) {
+        setTransferReadiness({
+          loading: false,
+          eligible: false,
+          blockers: [json?.error || 'Unable to inspect workspace transfer readiness.'],
+          warnings: [],
+        });
+        return;
+      }
+      setTransferReadiness({
+        loading: false,
+        eligible: Boolean(json.eligible),
+        driveType: json.drive?.driveType,
+        readinessStatus: json.drive?.readinessStatus,
+        oauthReauthorizationRequired: json.drive?.oauthReauthorizationRequired,
+        warnings: json.drive?.warnings || [],
+        blockers: json.blockers || [],
+        activeTransferId: json.activeTransferId ?? null,
+      });
+    } catch {
+      setTransferReadiness({
+        loading: false,
+        eligible: false,
+        blockers: ['Network error while checking Company Admin transfer readiness.'],
+        warnings: [],
+      });
+    }
+  };
+
+  const handleFinalizeCompletedTransfer = async (candidate: WorkspaceMember) => {
+    if (auth?.currentUser) {
+      await auth.currentUser.getIdToken(true).catch(() => undefined);
+    }
+    await actions.refreshWorkspaceBilling().catch(() => undefined);
+    setTransferNotice(
+      `Ownership transferred to ${candidate.displayName} (${candidate.email}). Firestore permissions and claims are synchronized.`
+    );
+    setTransferCandidate(null);
+    resetTransferModalState();
+  };
+
+  const handleReauthenticateForTransfer = async () => {
+    if (!auth?.currentUser) {
+      setTransferError('Please sign out and sign back in to verify your identity.');
+      return;
+    }
+    setTransferReauthenticating(true);
+    setTransferError(null);
+    try {
+      const hasGoogle = auth.currentUser.providerData.some((p) => p.providerId === 'google.com');
+      if (hasGoogle) {
+        await reauthenticateWithPopup(auth.currentUser, new GoogleAuthProvider());
+      }
+      await auth.currentUser.getIdToken(true);
+      setTransferRequiresReauth(false);
+      setTransferErrorCode(null);
+    } catch (err) {
+      setTransferError(
+        err instanceof Error
+          ? err.message
+          : 'Re-authentication did not complete. Please sign out and sign in again before initiating transfer.'
+      );
+    } finally {
+      setTransferReauthenticating(false);
+    }
+  };
+
+  const handleInitiateAdminTransfer = async () => {
+    if (!transferCandidate || !workspace?.id) return;
+    setTransferError(null);
+    setTransferErrorCode(null);
+    setTransferringOwnership(true);
+    try {
+      const headers = await getAuthRequestHeaders();
+      const resp = await fetch(
+        `/api/workspace/${encodeURIComponent(workspace.id)}/admin/transfer/initiate`,
+        {
+          method: 'POST',
+          headers: {
+            ...headers,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            proposedAdminUid: transferCandidate.uid,
+          }),
+        }
+      );
+      const json = (await resp.json().catch(() => null)) as {
+        error?: string;
+        code?: string;
+        confirmToken?: string;
+        transfer?: {
+          id: string;
+          confirmTokenExpiresAt?: string | null;
+          status: string;
+          firestoreSyncStatus: string;
+          proposedAdminUid: string;
+        };
+      } | null;
+
+      if (!resp.ok || !json?.transfer?.id || !json.confirmToken) {
+        const errCode = json?.code || null;
+        setTransferErrorCode(errCode);
+        if (errCode === 'STEP_UP_AUTH_REQUIRED') {
+          setTransferRequiresReauth(true);
+        }
+        setTransferError(
+          json?.error || 'Unable to initiate Company Admin transfer. Verify readiness and recent authentication.'
+        );
+        return;
+      }
+
+      setTransferRequiresReauth(false);
+      setTransferConfirmText('');
+      setTransferSession({
+        transferId: json.transfer.id,
+        confirmToken: json.confirmToken,
+        confirmTokenExpiresAt: json.transfer.confirmTokenExpiresAt ?? null,
+        status: json.transfer.status,
+        firestoreSyncStatus: json.transfer.firestoreSyncStatus,
+        proposedAdminUid: json.transfer.proposedAdminUid,
+      });
+      setTransferStep('initiated');
+    } catch (err) {
+      setTransferError(
+        err instanceof Error ? err.message : 'Unable to initiate Company Admin transfer.'
+      );
+    } finally {
+      setTransferringOwnership(false);
+    }
+  };
+
+  const handleConfirmAdminTransfer = async () => {
+    if (!transferCandidate || !workspace?.id || !transferSession) return;
+    setTransferError(null);
+    setTransferErrorCode(null);
+    setTransferringOwnership(true);
+    try {
+      const headers = await getAuthRequestHeaders();
+      const resp = await fetch(
+        `/api/workspace/${encodeURIComponent(workspace.id)}/admin/transfer/confirm`,
+        {
+          method: 'POST',
+          headers: {
+            ...headers,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            transferId: transferSession.transferId,
+            confirmToken: transferSession.confirmToken,
+          }),
+        }
+      );
+      const json = (await resp.json().catch(() => null)) as {
+        error?: string;
+        code?: string;
+        transfer?: {
+          id: string;
+          status: string;
+          firestoreSyncStatus: string;
+          failureCode?: string | null;
+          failureDetail?: string | null;
+          retryCount?: number;
+          nextRetryAt?: string | null;
+          proposedAdminUid: string;
+        };
+      } | null;
+
+      if (!resp.ok || !json?.transfer) {
+        const errCode = json?.code || null;
+        setTransferErrorCode(errCode);
+        if (errCode === 'TOKEN_EXPIRED' || errCode === 'TOKEN_ALREADY_USED' || errCode === 'INVALID_CONFIRM_TOKEN') {
+          setTransferSession(null);
+          setTransferStep('readiness');
+        }
+        setTransferError(json?.error || 'Unable to confirm Company Admin transfer.');
+        return;
+      }
+
+      if (json.transfer.status === 'completed') {
+        await handleFinalizeCompletedTransfer(transferCandidate);
+        return;
+      }
+
+      // Transfer committed in PG, but Firestore / Firebase claims sync is pending or recoverable.
+      // NEVER report completion while partially synchronized!
+      setTransferSession((prev) =>
+        prev
+          ? {
+              ...prev,
+              confirmToken: '',
+              status: json.transfer!.status,
+              firestoreSyncStatus: json.transfer!.firestoreSyncStatus,
+              failureCode: json.transfer!.failureCode ?? null,
+              failureDetail: json.transfer!.failureDetail ?? null,
+              retryCount: json.transfer!.retryCount ?? 0,
+              nextRetryAt: json.transfer!.nextRetryAt ?? null,
+            }
+          : null
+      );
+      setTransferStep('sync_pending');
+    } catch (err) {
+      setTransferError(
+        err instanceof Error ? err.message : 'Unable to confirm Company Admin transfer.'
+      );
+    } finally {
+      setTransferringOwnership(false);
+    }
+  };
+
+  const handleRetryTransferSync = async () => {
+    if (!transferCandidate || !workspace?.id || !transferSession) return;
+    setTransferError(null);
+    setTransferRetryingSync(true);
+    try {
+      const headers = await getAuthRequestHeaders();
+      const resp = await fetch(
+        `/api/workspace/${encodeURIComponent(workspace.id)}/admin/transfer/${encodeURIComponent(transferSession.transferId)}/retry-sync`,
+        {
+          method: 'POST',
+          headers: {
+            ...headers,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({}),
+        }
+      );
+      const json = (await resp.json().catch(() => null)) as {
+        error?: string;
+        transfer?: {
+          status: string;
+          firestoreSyncStatus: string;
+          failureCode?: string | null;
+          failureDetail?: string | null;
+          retryCount?: number;
+          nextRetryAt?: string | null;
+        };
+      } | null;
+
+      if (!resp.ok || !json?.transfer) {
+        setTransferError(json?.error || 'Retry synchronization failed. Background retries remain scheduled.');
+        return;
+      }
+
+      if (json.transfer.status === 'completed') {
+        await handleFinalizeCompletedTransfer(transferCandidate);
+        return;
+      }
+
+      setTransferSession((prev) =>
+        prev
+          ? {
+              ...prev,
+              status: json.transfer!.status,
+              firestoreSyncStatus: json.transfer!.firestoreSyncStatus,
+              failureCode: json.transfer!.failureCode ?? null,
+              failureDetail: json.transfer!.failureDetail ?? null,
+              retryCount: json.transfer!.retryCount ?? prev.retryCount ?? 0,
+              nextRetryAt: json.transfer!.nextRetryAt ?? prev.nextRetryAt ?? null,
+            }
+          : null
+      );
+    } catch (err) {
+      setTransferError(err instanceof Error ? err.message : 'Unable to retry transfer sync.');
+    } finally {
+      setTransferRetryingSync(false);
+    }
+  };
+
+  useEffect(() => {
+    if (
+      transferStep !== 'sync_pending' ||
+      !transferCandidate ||
+      !transferSession?.transferId ||
+      !workspace?.id ||
+      isDemoMode
+    ) {
+      return;
+    }
+    const intervalId = setInterval(async () => {
+      try {
+        const headers = await getAuthRequestHeaders();
+        const resp = await fetch(
+          `/api/workspace/${encodeURIComponent(workspace.id)}/admin/transfer/${encodeURIComponent(transferSession.transferId)}`,
+          { headers }
+        );
+        if (!resp.ok) return;
+        const json = (await resp.json().catch(() => null)) as {
+          transfer?: {
+            status: string;
+            firestoreSyncStatus: string;
+            failureCode?: string | null;
+            failureDetail?: string | null;
+            retryCount?: number;
+            nextRetryAt?: string | null;
+          };
+        } | null;
+        if (!json?.transfer) return;
+        if (json.transfer.status === 'completed') {
+          clearInterval(intervalId);
+          await handleFinalizeCompletedTransfer(transferCandidate);
+          return;
+        }
+        setTransferSession((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: json.transfer!.status,
+                firestoreSyncStatus: json.transfer!.firestoreSyncStatus,
+                failureCode: json.transfer!.failureCode ?? null,
+                failureDetail: json.transfer!.failureDetail ?? null,
+                retryCount: json.transfer!.retryCount ?? prev.retryCount,
+                nextRetryAt: json.transfer!.nextRetryAt ?? prev.nextRetryAt,
+              }
+            : null
+        );
+      } catch {
+        // Non-fatal background polling error
+      }
+    }, 3000);
+    return () => clearInterval(intervalId);
+  }, [transferStep, transferCandidate, transferSession?.transferId, workspace?.id, isDemoMode]);
 
   // Audit Log search, filter, and pagination
   const [auditSearch, setAuditSearch] = useState('');
@@ -695,6 +1125,336 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  interface DriveProtectionStatusResponse {
+    envDefaultAllowCustomerDelete: boolean;
+    envSource: 'default' | 'env' | 'invalid_env_fallback';
+    envInvalidValue: boolean;
+    workspaceOverrideAllowCustomerDelete: boolean | null;
+    effectiveAllowCustomerDelete: boolean;
+    effectiveSource: 'env_default' | 'env' | 'invalid_env_fallback' | 'workspace_override';
+    explanation: string;
+    capabilities?: {
+      storageKind: 'my_drive' | 'shared_drive' | 'unknown';
+      veyloDeletionBlocked: boolean;
+      nativeDeleteRestrictionAvailable: boolean;
+      ownerCanDeleteDirectly: boolean;
+      requiresCustomerAction: boolean;
+      driveRole: string | null;
+      summary: string;
+      limitationNote: string;
+    };
+  }
+
+  const [driveProtection, setDriveProtection] = useState<DriveProtectionStatusResponse | null>(null);
+  const [driveProtectionLoading, setDriveProtectionLoading] = useState(false);
+  const [driveProtectionSaving, setDriveProtectionSaving] = useState(false);
+  const [driveProtectionError, setDriveProtectionError] = useState<string | null>(null);
+
+  // Settings → Join a Company (invite code preview + confirm)
+  const [joinInviteCode, setJoinInviteCode] = useState('');
+  const [joinPreview, setJoinPreview] = useState<{
+    valid: boolean;
+    canJoin: boolean;
+    reasonCode: string;
+    reasonMessage: string;
+    workspaceName?: string;
+    assignedRole?: string;
+    seatLimit?: number;
+    activeStaffCount?: number;
+  } | null>(null);
+  const [joinBusy, setJoinBusy] = useState<'preview' | 'confirm' | null>(null);
+  const [joinError, setJoinError] = useState<string | null>(null);
+  const [joinSuccess, setJoinSuccess] = useState<string | null>(null);
+
+  const handlePreviewJoinInvite = async () => {
+    if (isDemoMode || !joinInviteCode.trim()) return;
+    setJoinBusy('preview');
+    setJoinError(null);
+    setJoinSuccess(null);
+    setJoinPreview(null);
+    try {
+      const headers = await getAuthRequestHeaders();
+      const resp = await fetch('/api/invites/validate', {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: joinInviteCode.trim() }),
+      });
+      const json = (await resp.json().catch(() => null)) as
+        | {
+            valid: boolean;
+            canJoin: boolean;
+            reasonCode: string;
+            reasonMessage: string;
+            workspaceName?: string;
+            assignedRole?: string;
+            seatLimit?: number;
+            activeStaffCount?: number;
+            error?: string;
+          }
+        | null;
+      if (!resp.ok || !json) {
+        setJoinError(json?.error || 'Unable to validate invitation code.');
+        return;
+      }
+      setJoinPreview(json);
+    } catch {
+      setJoinError('Unable to reach server to validate invitation code.');
+    } finally {
+      setJoinBusy(null);
+    }
+  };
+
+  const handleConfirmJoinCompany = async () => {
+    if (isDemoMode || !joinInviteCode.trim() || !joinPreview?.canJoin) return;
+    setJoinBusy('confirm');
+    setJoinError(null);
+    setJoinSuccess(null);
+    try {
+      const headers = await getAuthRequestHeaders();
+      const resp = await fetch('/api/invites/join', {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: joinInviteCode.trim() }),
+      });
+      const json = (await resp.json().catch(() => null)) as
+        | {
+            ok?: boolean;
+            alreadyMember?: boolean;
+            workspace?: { name?: string };
+            error?: string;
+          }
+        | null;
+      if (!resp.ok || !json?.ok) {
+        setJoinError(json?.error || 'Unable to join company workspace.');
+        return;
+      }
+      setJoinSuccess(
+        json.alreadyMember
+          ? `You are already an active member of ${json.workspace?.name || 'this company'}.`
+          : `Joined ${json.workspace?.name || 'the company workspace'} as Company Staff. Refresh or switch workspaces to access shared data.`
+      );
+      setJoinInviteCode('');
+      setJoinPreview(null);
+    } catch {
+      setJoinError('Unable to complete company join request.');
+    } finally {
+      setJoinBusy(null);
+    }
+  };
+
+  const refreshDriveProtectionStatus = async () => {
+    if (isDemoMode || !workspace?.id) return;
+    setDriveProtectionLoading(true);
+    setDriveProtectionError(null);
+    try {
+      const headers = await getAuthRequestHeaders();
+      if (!headers.Authorization) return;
+      const resp = await fetch(`/api/byos/${encodeURIComponent(workspace.id)}/drive/protection`, {
+        headers,
+      });
+      if (!resp.ok) {
+        const errJson = (await resp.json().catch(() => null)) as { error?: string } | null;
+        setDriveProtectionError(errJson?.error || 'Unable to load Google Drive protection status.');
+        return;
+      }
+      const data = (await resp.json()) as DriveProtectionStatusResponse;
+      setDriveProtection(data);
+    } catch {
+      setDriveProtectionError('Unable to load Google Drive protection status.');
+    } finally {
+      setDriveProtectionLoading(false);
+    }
+  };
+
+  const handleUpdateDriveProtection = async (allowCustomerDriveDelete: boolean) => {
+    if (isDemoMode || !workspace?.id || !allowStorageManagement || driveProtectionSaving) return;
+    setDriveProtectionSaving(true);
+    setDriveProtectionError(null);
+    try {
+      const headers = await getAuthRequestHeaders();
+      const resp = await fetch(`/api/byos/${encodeURIComponent(workspace.id)}/drive/protection`, {
+        method: 'PUT',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ allowCustomerDriveDelete }),
+      });
+      const json = (await resp.json().catch(() => null)) as
+        | (DriveProtectionStatusResponse & { error?: string })
+        | null;
+      if (!resp.ok || !json) {
+        setDriveProtectionError(json?.error || 'Unable to save Google Drive protection setting.');
+        return;
+      }
+      setDriveProtection(json);
+    } catch {
+      setDriveProtectionError('Unable to save Google Drive protection setting.');
+    } finally {
+      setDriveProtectionSaving(false);
+    }
+  };
+
+  const refreshDriveHandoverStatus = async (migrationId: string) => {
+    if (!workspace?.id || !migrationId) return;
+    const headers = await getAuthRequestHeaders();
+    const resp = await fetch(
+      `/api/workspace/${encodeURIComponent(workspace.id)}/drive/handover/${encodeURIComponent(migrationId)}`,
+      { headers }
+    );
+    const json = (await resp.json().catch(() => null)) as {
+      migration?: DriveHandoverMigrationView;
+      items?: DriveHandoverItemView[];
+      error?: string;
+    } | null;
+    if (!resp.ok || !json?.migration) {
+      throw new Error(json?.error || 'Unable to load Drive handover status.');
+    }
+    setHandoverMigration(json.migration);
+    setHandoverItems(Array.isArray(json.items) ? json.items : []);
+  };
+
+  const handleStartDriveHandover = async () => {
+    if (!workspace?.id || !allowStorageManagement || handoverBusyStep) return;
+    const srcUid = handoverSourceUid.trim() || accessContext?.uid || workspace.ownerId || '';
+    const dstUid = handoverDestUid.trim();
+    if (!srcUid || !dstUid) {
+      setHandoverError('Select both source and destination workspace member UIDs before starting handover.');
+      return;
+    }
+    setHandoverBusyStep('start');
+    setHandoverError(null);
+    setHandoverSuccessNotice(null);
+    try {
+      const headers = await getAuthRequestHeaders();
+      const resp = await fetch(
+        `/api/workspace/${encodeURIComponent(workspace.id)}/drive/handover/start`,
+        {
+          method: 'POST',
+          headers: { ...headers, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            handoverKind,
+            sourceOwnerUid: srcUid,
+            destinationOwnerUid: dstUid,
+            driveType: handoverDriveType,
+            sharedDriveId: handoverDriveType === 'shared_drive' ? handoverSharedDriveId.trim() || null : null,
+            sourceRootFolderId: handoverDriveType === 'shared_drive' ? handoverSharedDriveId.trim() || null : null,
+          }),
+        }
+      );
+      const json = (await resp.json().catch(() => null)) as {
+        migration?: DriveHandoverMigrationView;
+        error?: string;
+      } | null;
+      if (!resp.ok || !json?.migration) {
+        setHandoverError(json?.error || 'Unable to start Google Drive handover.');
+        return;
+      }
+      setHandoverMigration(json.migration);
+      setHandoverItems([]);
+    } catch (err) {
+      setHandoverError(err instanceof Error ? err.message : 'Unable to start Google Drive handover.');
+    } finally {
+      setHandoverBusyStep(null);
+    }
+  };
+
+  const handleBindCurrentSourceDrive = async () => {
+    if (!workspace?.id || !handoverMigration || handoverBusyStep) return;
+    setHandoverBusyStep('bind-source');
+    setHandoverError(null);
+    try {
+      const headers = await getAuthRequestHeaders();
+      const resp = await fetch(
+        `/api/workspace/${encodeURIComponent(workspace.id)}/drive/handover/${encodeURIComponent(handoverMigration.id)}/bind-current-source`,
+        {
+          method: 'POST',
+          headers: { ...headers, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sharedDriveId: handoverSharedDriveId.trim() || null,
+          }),
+        }
+      );
+      const json = (await resp.json().catch(() => null)) as {
+        migration?: DriveHandoverMigrationView;
+        error?: string;
+      } | null;
+      if (!resp.ok || !json?.migration) {
+        setHandoverError(json?.error || 'Unable to bind current workspace Google Drive source.');
+        return;
+      }
+      setHandoverMigration(json.migration);
+    } catch (err) {
+      setHandoverError(err instanceof Error ? err.message : 'Unable to bind current workspace Drive.');
+    } finally {
+      setHandoverBusyStep(null);
+    }
+  };
+
+  const handleAuthorizeHandoverAccount = async (role: 'source' | 'destination') => {
+    if (!workspace?.id || !handoverMigration || handoverBusyStep) return;
+    setHandoverBusyStep(`oauth-${role}`);
+    setHandoverError(null);
+    try {
+      await launchOAuthPopup('google-drive', {
+        workspaceId: workspace.id,
+        handoverMigrationId: handoverMigration.id,
+        handoverRole: role,
+      });
+      await refreshDriveHandoverStatus(handoverMigration.id);
+    } catch (err) {
+      setHandoverError(err instanceof Error ? err.message : `Google Drive ${role} authorization failed.`);
+    } finally {
+      setHandoverBusyStep(null);
+    }
+  };
+
+  const handleRunHandoverStep = async (step: 'inventory' | 'execute' | 'verify' | 'retry' | 'cutover') => {
+    if (!workspace?.id || !handoverMigration || handoverBusyStep) return;
+    setHandoverBusyStep(step);
+    setHandoverError(null);
+    try {
+      const headers = await getAuthRequestHeaders();
+      const resp = await fetch(
+        `/api/workspace/${encodeURIComponent(workspace.id)}/drive/handover/${encodeURIComponent(handoverMigration.id)}/${step}`,
+        {
+          method: 'POST',
+          headers: { ...headers, 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        }
+      );
+      const json = (await resp.json().catch(() => null)) as {
+        migration?: DriveHandoverMigrationView;
+        items?: DriveHandoverItemView[];
+        deltaChangesDetected?: boolean;
+        error?: string;
+      } | null;
+      if (!resp.ok || !json?.migration) {
+        setHandoverError(json?.error || `Drive handover step "${step}" failed.`);
+        await refreshDriveHandoverStatus(handoverMigration.id).catch(() => undefined);
+        return;
+      }
+      setHandoverMigration(json.migration);
+      if (Array.isArray(json.items)) {
+        setHandoverItems(json.items);
+      } else {
+        await refreshDriveHandoverStatus(handoverMigration.id).catch(() => undefined);
+      }
+      if (json.migration.status === 'completed') {
+        setHandoverSuccessNotice(
+          'Google Drive BYOS handover verified and atomically cut over to the destination Drive.'
+        );
+        void refreshServerByosStatus();
+      } else if (json.migration.status === 'old_connection_retirement_pending') {
+        setHandoverSuccessNotice(
+          'Destination Drive activated. Concurrent sync delta detected — reconcile final delta before retiring the old connection.'
+        );
+        void refreshServerByosStatus();
+      }
+    } catch (err) {
+      setHandoverError(err instanceof Error ? err.message : `Drive handover step "${step}" failed.`);
+    } finally {
+      setHandoverBusyStep(null);
+    }
+  };
+
   const refreshCalendarStatuses = async () => {
     if (isDemoMode) return;
     setLoadingGoogleCal(true);
@@ -717,6 +1477,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   useEffect(() => {
     if (isDemoMode || (rawTab !== 'byok' && rawTab !== 'byos')) return;
     void refreshServerByosStatus();
+    if (rawTab === 'byos') {
+      void refreshDriveProtectionStatus();
+    }
     if (rawTab === 'byok') {
       void refreshCalendarStatuses();
     }
@@ -1630,6 +2393,426 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           );
         })}
       </div>
+
+      {effectiveActiveByosProvider === 'google-drive' && !isDemoMode && (
+        <div
+          data-testid="google-drive-protection-card"
+          className="border border-slate-200 dark:border-[#1E293B] rounded-xl bg-white dark:bg-[#0F1623] p-4 space-y-3 text-xs"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="space-y-1 max-w-2xl">
+              <div className="flex flex-wrap items-center gap-2">
+                <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Google Drive Protection
+                </h4>
+                {driveProtection && (
+                  <span
+                    className={`px-2 py-0.5 rounded font-medium ${
+                      driveProtection.effectiveAllowCustomerDelete
+                        ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800/70'
+                        : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/70'
+                    }`}
+                  >
+                    {driveProtection.effectiveAllowCustomerDelete
+                      ? 'Customer deletion allowed'
+                      : 'Protected (deletion disabled)'}
+                  </span>
+                )}
+              </div>
+              <p className="text-slate-700 dark:text-slate-200 font-medium">
+                Allow customers to delete Google Drive files and folders
+              </p>
+              <p className="text-slate-500 dark:text-slate-400 leading-relaxed">
+                {driveProtection?.explanation ||
+                  'When disabled, Veylo protects canonical CRM storage files and folders from deletion through the application. Your Google Drive account owner may still have the ability to delete their own files directly in Google Drive.'}
+              </p>
+            </div>
+
+            <div className="inline-flex rounded-lg border border-slate-200 dark:border-[#1E293B] overflow-hidden shrink-0">
+              <button
+                type="button"
+                data-testid="drive-protection-no-btn"
+                disabled={
+                  !allowStorageManagement || driveProtectionLoading || driveProtectionSaving || !driveProtection
+                }
+                aria-pressed={driveProtection ? !driveProtection.effectiveAllowCustomerDelete : undefined}
+                onClick={() => void handleUpdateDriveProtection(false)}
+                className={`h-8 px-3.5 text-xs font-medium cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 ${
+                  driveProtection && !driveProtection.effectiveAllowCustomerDelete
+                    ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900'
+                    : 'bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-300 hover:bg-[#F4F7FA] dark:hover:bg-[#1E293B]'
+                }`}
+              >
+                No
+              </button>
+              <button
+                type="button"
+                data-testid="drive-protection-yes-btn"
+                disabled={
+                  !allowStorageManagement || driveProtectionLoading || driveProtectionSaving || !driveProtection
+                }
+                aria-pressed={driveProtection ? driveProtection.effectiveAllowCustomerDelete : undefined}
+                onClick={() => void handleUpdateDriveProtection(true)}
+                className={`h-8 px-3.5 text-xs font-medium border-l border-slate-200 dark:border-[#1E293B] cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 ${
+                  driveProtection?.effectiveAllowCustomerDelete
+                    ? 'bg-amber-600 text-white'
+                    : 'bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-300 hover:bg-[#F4F7FA] dark:hover:bg-[#1E293B]'
+                }`}
+              >
+                Yes
+              </button>
+            </div>
+          </div>
+
+          {driveProtectionError && (
+            <div
+              role="alert"
+              className="p-2.5 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/70 rounded-lg text-red-800 dark:text-red-200"
+            >
+              {driveProtectionError}
+            </div>
+          )}
+
+          {driveProtection?.capabilities && (
+            <div className="rounded-lg bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] p-3 space-y-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+              <div className="flex flex-wrap items-center gap-2 font-medium text-slate-800 dark:text-slate-100">
+                <span>
+                  Drive type:{' '}
+                  {driveProtection.capabilities.storageKind === 'shared_drive'
+                    ? 'Google Workspace Shared Drive'
+                    : driveProtection.capabilities.storageKind === 'my_drive'
+                      ? 'Personal Google My Drive'
+                      : 'Not verified'}
+                </span>
+                {driveProtection.capabilities.requiresCustomerAction && (
+                  <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300">
+                    Action recommended in Google Drive
+                  </span>
+                )}
+              </div>
+              <p>{driveProtection.capabilities.summary}</p>
+              <p className="text-slate-500 dark:text-slate-400">
+                {driveProtection.capabilities.limitationNote}
+              </p>
+              <p className="text-slate-500 dark:text-slate-400">
+                Policy source:{' '}
+                {driveProtection.effectiveSource === 'workspace_override'
+                  ? 'Workspace admin override'
+                  : driveProtection.effectiveSource === 'env'
+                    ? 'Server environment variable'
+                    : driveProtection.effectiveSource === 'invalid_env_fallback'
+                      ? 'Invalid server environment value (safely defaulted to No)'
+                      : 'Default (No)'}
+                {!allowStorageManagement && ' · Only Company Admins can change this setting.'}
+              </p>
+            </div>
+          )}
+        </div>
+      )}
+
+      {allowStorageManagement && !isDemoMode && workspace?.id && (
+        <div
+          data-testid="google-drive-handover-card"
+          className="border border-slate-200 dark:border-[#1E293B] rounded-xl bg-white dark:bg-[#0F1623] p-4 space-y-3 text-xs"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Google Drive BYOS Handover &amp; Migration
+              </h4>
+              <p className="text-slate-500 dark:text-slate-400">
+                Safely migrate canonical Stage 2 BYOS folders, attachments, and ZSTD Parquet snapshots with checksum &amp; Parquet integrity verification before cutover.
+              </p>
+            </div>
+            {handoverMigration && (
+              <span
+                data-testid="drive-handover-status-badge"
+                className={`px-2 py-0.5 rounded font-mono text-[11px] font-medium ${
+                  handoverMigration.status === 'completed'
+                    ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
+                    : handoverMigration.status === 'failed_recoverable'
+                      ? 'bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800'
+                      : 'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800'
+                }`}
+              >
+                {handoverMigration.status}
+              </span>
+            )}
+          </div>
+
+          {!handoverMigration ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1">
+                  Handover Kind
+                </label>
+                <select
+                  value={handoverKind}
+                  onChange={(e) => setHandoverKind(e.target.value as 'admin_transfer' | 'staff_departure')}
+                  className="w-full h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                >
+                  <option value="admin_transfer">Company Admin Transfer</option>
+                  <option value="staff_departure">Departing Staff File Handover</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1">
+                  Google Drive Ownership Model
+                </label>
+                <select
+                  value={handoverDriveType}
+                  onChange={(e) =>
+                    setHandoverDriveType(
+                      e.target.value as 'my_drive_personal' | 'my_drive_workspace' | 'shared_drive'
+                    )
+                  }
+                  className="w-full h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                >
+                  <option value="my_drive_personal">Personal Gmail My Drive (Stream Copy)</option>
+                  <option value="my_drive_workspace">Google Workspace My Drive</option>
+                  <option value="shared_drive">Google Workspace Shared Drive (Organizer Check)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1">
+                  Source Owner UID
+                </label>
+                <input
+                  type="text"
+                  value={handoverSourceUid}
+                  onChange={(e) => setHandoverSourceUid(e.target.value)}
+                  placeholder={accessContext?.uid || 'source_uid'}
+                  className="w-full h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-mono text-[11px]"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1">
+                  Destination Owner UID
+                </label>
+                <select
+                  value={handoverDestUid}
+                  onChange={(e) => setHandoverDestUid(e.target.value)}
+                  className="w-full h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                >
+                  <option value="">Select active member...</option>
+                  {workspaceMembers
+                    .filter((m) => m.status === 'active' && m.uid !== handoverSourceUid)
+                    .map((m) => (
+                      <option key={m.uid} value={m.uid}>
+                        {m.displayName} ({m.email})
+                      </option>
+                    ))}
+                </select>
+              </div>
+              {handoverDriveType === 'shared_drive' && (
+                <div className="md:col-span-2">
+                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1">
+                    Google Shared Drive ID
+                  </label>
+                  <input
+                    type="text"
+                    value={handoverSharedDriveId}
+                    onChange={(e) => setHandoverSharedDriveId(e.target.value)}
+                    placeholder="0AO..."
+                    className="w-full h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-mono text-[11px]"
+                  />
+                </div>
+              )}
+              <div className="md:col-span-2 flex justify-end">
+                <button
+                  type="button"
+                  data-testid="start-drive-handover-btn"
+                  disabled={Boolean(handoverBusyStep) || !handoverDestUid}
+                  onClick={() => void handleStartDriveHandover()}
+                  className="h-8 px-3.5 rounded-lg bg-slate-900 dark:bg-blue-600 text-white font-medium hover:bg-slate-800 dark:hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+                >
+                  {handoverBusyStep === 'start' ? 'Starting...' : 'Start Drive Handover'}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 p-2.5 rounded-lg bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B]">
+                <div>
+                  <div className="text-[10px] text-slate-500">Folders</div>
+                  <div className="font-semibold text-slate-900 dark:text-slate-100">
+                    {handoverMigration.totalDiscoveredFolders}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-slate-500">Files Copied / Discovered</div>
+                  <div className="font-semibold text-slate-900 dark:text-slate-100">
+                    {handoverMigration.filesCopied} / {handoverMigration.totalDiscoveredFiles}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-slate-500">Verified Items</div>
+                  <div className="font-semibold text-emerald-700 dark:text-emerald-300">
+                    {handoverMigration.filesVerified}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] text-slate-500">Failed Items</div>
+                  <div className="font-semibold text-red-600 dark:text-red-400">
+                    {handoverMigration.filesFailed}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                <span className="text-slate-600 dark:text-slate-300">
+                  Source OAuth:{' '}
+                  <strong>
+                    {handoverMigration.sourceAuthorizedAt
+                      ? handoverMigration.sourceGoogleAccount || 'Authorized'
+                      : 'Not bound'}
+                  </strong>
+                </span>
+                <span className="text-slate-400">·</span>
+                <span className="text-slate-600 dark:text-slate-300">
+                  Destination OAuth:{' '}
+                  <strong>
+                    {handoverMigration.destinationAuthorizedAt
+                      ? handoverMigration.destinationGoogleAccount || 'Authorized'
+                      : 'Not bound'}
+                  </strong>
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {effectiveActiveByosProvider === 'google-drive' && !handoverMigration.sourceAuthorizedAt && (
+                  <button
+                    type="button"
+                    disabled={Boolean(handoverBusyStep)}
+                    onClick={() => void handleBindCurrentSourceDrive()}
+                    className="h-7 px-2.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 disabled:opacity-50 cursor-pointer"
+                  >
+                    {handoverBusyStep === 'bind-source' ? 'Binding...' : 'Use Active Source Drive'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={Boolean(handoverBusyStep) || handoverMigration.status === 'completed'}
+                  onClick={() => void handleAuthorizeHandoverAccount('source')}
+                  className="h-7 px-2.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 disabled:opacity-50 cursor-pointer"
+                >
+                  {handoverBusyStep === 'oauth-source' ? 'Connecting Source...' : 'Authorize Source Google'}
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(handoverBusyStep) || handoverMigration.status === 'completed'}
+                  onClick={() => void handleAuthorizeHandoverAccount('destination')}
+                  className="h-7 px-2.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 disabled:opacity-50 cursor-pointer"
+                >
+                  {handoverBusyStep === 'oauth-destination'
+                    ? 'Connecting Destination...'
+                    : 'Authorize Destination Google'}
+                </button>
+                <button
+                  type="button"
+                  data-testid="handover-inventory-btn"
+                  disabled={Boolean(handoverBusyStep) || handoverMigration.status === 'completed'}
+                  onClick={() => void handleRunHandoverStep('inventory')}
+                  className="h-7 px-2.5 rounded-md bg-slate-800 text-white hover:bg-slate-700 disabled:opacity-50 cursor-pointer"
+                >
+                  {handoverBusyStep === 'inventory' ? 'Inventorying...' : '1. Run Inventory'}
+                </button>
+                {handoverMigration.driveType !== 'shared_drive' && (
+                  <>
+                    <button
+                      type="button"
+                      data-testid="handover-execute-btn"
+                      disabled={Boolean(handoverBusyStep) || handoverMigration.status === 'completed'}
+                      onClick={() => void handleRunHandoverStep('execute')}
+                      className="h-7 px-2.5 rounded-md bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+                    >
+                      {handoverBusyStep === 'execute' ? 'Transferring...' : '2. Transfer Files'}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="handover-verify-btn"
+                      disabled={Boolean(handoverBusyStep) || handoverMigration.status === 'completed'}
+                      onClick={() => void handleRunHandoverStep('verify')}
+                      className="h-7 px-2.5 rounded-md bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 cursor-pointer"
+                    >
+                      {handoverBusyStep === 'verify' ? 'Verifying...' : '3. Verify Checksums & Parquet'}
+                    </button>
+                  </>
+                )}
+                {handoverMigration.status === 'failed_recoverable' && (
+                  <button
+                    type="button"
+                    data-testid="handover-retry-btn"
+                    disabled={Boolean(handoverBusyStep)}
+                    onClick={() => void handleRunHandoverStep('retry')}
+                    className="h-7 px-2.5 rounded-md bg-amber-600 text-white hover:bg-amber-700 disabled:opacity-50 cursor-pointer"
+                  >
+                    {handoverBusyStep === 'retry' ? 'Retrying...' : 'Retry Failed / Interrupted'}
+                  </button>
+                )}
+                {handoverMigration.status === 'cutover_ready' && (
+                  <button
+                    type="button"
+                    data-testid="handover-cutover-btn"
+                    disabled={Boolean(handoverBusyStep)}
+                    onClick={() => void handleRunHandoverStep('cutover')}
+                    className="h-7 px-3 rounded-md bg-emerald-600 text-white font-semibold hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                  >
+                    {handoverBusyStep === 'cutover' ? 'Cutting over...' : '4. Atomic Cutover'}
+                  </button>
+                )}
+                {handoverMigration.status !== 'completed' && (
+                  <button
+                    type="button"
+                    disabled={Boolean(handoverBusyStep)}
+                    onClick={() => {
+                      setHandoverMigration(null);
+                      setHandoverItems([]);
+                      setHandoverError(null);
+                    }}
+                    className="h-7 px-2 rounded-md text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
+                  >
+                    Reset View
+                  </button>
+                )}
+              </div>
+
+              {handoverItems.some((i) => i.status === 'failed') && (
+                <div className="rounded-lg border border-red-200 dark:border-red-800/70 bg-red-50 dark:bg-red-950/30 p-2.5 space-y-1">
+                  <div className="font-semibold text-red-800 dark:text-red-200">
+                    Recoverable Item Errors (source Drive preserved)
+                  </div>
+                  {handoverItems
+                    .filter((i) => i.status === 'failed')
+                    .slice(0, 5)
+                    .map((i) => (
+                      <div key={i.sourceDriveId} className="text-[11px] text-red-700 dark:text-red-300">
+                        {i.sourceName}: {i.errorCode || 'FAILED'} — {i.errorMessage || 'Retry needed'}
+                      </div>
+                    ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {handoverError && (
+            <div
+              role="alert"
+              className="p-2.5 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/70 rounded-lg text-red-800 dark:text-red-200"
+            >
+              {handoverError}
+            </div>
+          )}
+          {handoverSuccessNotice && (
+            <div
+              role="status"
+              className="p-2.5 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 rounded-lg text-emerald-800 dark:text-emerald-200"
+            >
+              {handoverSuccessNotice}
+            </div>
+          )}
+        </div>
+      )}
 
       {effectiveActiveByosProvider === 'google-drive' && (drivePullError || drivePullResult) && (
         <div
@@ -3825,11 +5008,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             <button
                               type="button"
                               data-testid={`transfer-ownership-btn-${member.uid}`}
-                              onClick={() => {
-                                setTransferError(null);
-                                setTransferConfirmText('');
-                                setTransferCandidate(member);
-                              }}
+                                onClick={() => {
+                                  resetTransferModalState();
+                                  setTransferCandidate(member);
+                                  void loadTransferReadiness(member.uid);
+                                }}
                               className="h-8 px-3 text-xs font-semibold text-amber-950 dark:text-amber-100 bg-amber-100 dark:bg-amber-900/60 hover:bg-amber-200 dark:hover:bg-amber-800 border border-amber-300 dark:border-amber-700 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
                             >
                               Transfer Ownership
@@ -3839,6 +5022,90 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </div>
                     );
                   })()}
+                </div>
+              )}
+            </div>
+          )}
+
+          {!isDemoMode && (
+            <div
+              data-testid="settings-join-company-card"
+              className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5 sm:p-6 space-y-3"
+            >
+              <div>
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display">
+                  Join a Company
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Have an invitation code from your Company Admin? Validate it below to join as Company Staff while keeping your existing personal account.
+                </p>
+              </div>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="text"
+                  data-testid="join-company-code-input"
+                  value={joinInviteCode}
+                  onChange={(e) => {
+                    setJoinInviteCode(e.target.value);
+                    setJoinPreview(null);
+                    setJoinError(null);
+                    setJoinSuccess(null);
+                  }}
+                  placeholder="VYL-XXXX-XXXX-XXXX"
+                  className="flex-1 h-9 px-3 text-sm font-mono uppercase bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:border-blue-600"
+                />
+                <button
+                  type="button"
+                  data-testid="join-company-validate-btn"
+                  disabled={!joinInviteCode.trim() || joinBusy !== null}
+                  onClick={handlePreviewJoinInvite}
+                  className="h-9 px-4 text-xs font-semibold text-slate-800 dark:text-slate-100 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 rounded-lg disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                >
+                  {joinBusy === 'preview' ? 'Checking...' : 'Check Code'}
+                </button>
+              </div>
+              {joinPreview && (
+                <div
+                  data-testid="join-company-preview"
+                  className={`p-3 rounded-lg border text-xs space-y-2 ${
+                    joinPreview.canJoin
+                      ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
+                      : 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'
+                  }`}
+                >
+                  <p className="font-semibold">{joinPreview.reasonMessage}</p>
+                  {joinPreview.workspaceName && (
+                    <p>
+                      Company: <span className="font-semibold">{joinPreview.workspaceName}</span> · Role: Company Staff
+                      {typeof joinPreview.seatLimit === 'number' && typeof joinPreview.activeStaffCount === 'number'
+                        ? ` · Seats used: ${joinPreview.activeStaffCount}/${joinPreview.seatLimit}`
+                        : ''}
+                    </p>
+                  )}
+                  {joinPreview.canJoin && (
+                    <button
+                      type="button"
+                      data-testid="join-company-confirm-btn"
+                      disabled={joinBusy !== null}
+                      onClick={handleConfirmJoinCompany}
+                      className="h-8 px-3.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg disabled:opacity-50 cursor-pointer"
+                    >
+                      {joinBusy === 'confirm' ? 'Joining...' : 'Confirm Join as Staff'}
+                    </button>
+                  )}
+                </div>
+              )}
+              {joinError && (
+                <div
+                  role="alert"
+                  className="p-2.5 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 rounded-lg text-xs text-red-700 dark:text-red-300"
+                >
+                  {joinError}
+                </div>
+              )}
+              {joinSuccess && (
+                <div className="p-2.5 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 rounded-lg text-xs font-medium text-emerald-800 dark:text-emerald-300">
+                  {joinSuccess}
                 </div>
               )}
             </div>
@@ -4497,96 +5764,236 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </AccessibleDialog>
       )}
 
-      {/* Company Admin Ownership Transfer Confirmation Modal */}
+      {/* Company Admin Two-Step Ownership Transfer Modal */}
       {transferCandidate && (
         <AccessibleDialog
-          onClose={() => setTransferCandidate(null)}
-          closeOnEscape={!transferringOwnership}
+          onClose={() => {
+            if (!transferringOwnership && !transferRetryingSync) {
+              setTransferCandidate(null);
+              resetTransferModalState();
+            }
+          }}
+          closeOnEscape={!transferringOwnership && !transferRetryingSync}
           ariaLabel="Transfer workspace ownership"
         >
-            <div className="shrink-0 px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2.5">
-              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 font-display">
-                Transfer Workspace Ownership?
-              </h3>
-            </div>
-            <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 text-xs text-slate-600 dark:text-slate-300 space-y-3">
-              <p>
-                You are transferring full Company Admin ownership of{' '}
-                <span className="font-semibold text-slate-900 dark:text-slate-100">{workspace?.name || 'this workspace'}</span>{' '}
-                to{' '}
-                <span className="font-semibold text-slate-900 dark:text-slate-100">
-                  {transferCandidate.displayName} ({transferCandidate.email})
-                </span>
-                .
-              </p>
-              <p className="text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-lg p-2.5">
-                Once confirmed, your account becomes Company Staff immediately and only the new owner can manage billing, team seats, or reverse this transfer.
-              </p>
-              <div>
-                <label
-                  htmlFor="transfer-ownership-confirm-input"
-                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
-                >
-                  Type <span className="font-mono font-bold text-slate-900 dark:text-slate-100">TRANSFER</span> to confirm
-                </label>
-                <input
-                  id="transfer-ownership-confirm-input"
-                  type="text"
-                  data-testid="transfer-ownership-confirm-input"
-                  value={transferConfirmText}
-                  onChange={(e) => setTransferConfirmText(e.target.value)}
-                  placeholder="TRANSFER"
-                  className="w-full h-9 px-3 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:border-blue-600"
-                />
-              </div>
-              {transferError && (
+          <div className="shrink-0 px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 font-display">
+              {transferStep === 'sync_pending'
+                ? 'Firestore Sync Pending — Action Required'
+                : transferStep === 'initiated'
+                  ? 'Step 2: Confirm Workspace Ownership Transfer'
+                  : 'Step 1: Verify & Initiate Ownership Transfer'}
+            </h3>
+          </div>
+          <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 text-xs text-slate-600 dark:text-slate-300 space-y-3">
+            <p>
+              Transferring full Company Admin ownership of{' '}
+              <span className="font-semibold text-slate-900 dark:text-slate-100">
+                {workspace?.name || 'this workspace'}
+              </span>{' '}
+              to{' '}
+              <span className="font-semibold text-slate-900 dark:text-slate-100">
+                {transferCandidate.displayName} ({transferCandidate.email})
+              </span>
+              .
+            </p>
+
+            {transferStep === 'readiness' && (
+              <>
+                <p className="text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-lg p-2.5">
+                  Step 1 checks Google Drive handover readiness and verifies that your login occurred within the last 15 minutes before issuing a single-use confirmation token.
+                </p>
+                {transferReadiness?.loading && (
+                  <div className="flex items-center gap-2 p-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/60">
+                    <Loader2 className="w-4 h-4 animate-spin text-blue-600" />
+                    <span>Inspecting Google Drive & workspace transfer readiness...</span>
+                  </div>
+                )}
+                {transferReadiness && !transferReadiness.loading && (
+                  <div
+                    data-testid="transfer-drive-readiness-panel"
+                    className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 p-2.5 space-y-1.5"
+                  >
+                    <p className="font-semibold text-slate-800 dark:text-slate-100">
+                      Google Drive status:{' '}
+                      {transferReadiness.driveType === 'shared_drive'
+                        ? 'Shared Drive (no file copying required)'
+                        : transferReadiness.driveType === 'my_drive'
+                          ? 'My Drive (ownership handover or copy required)'
+                          : transferReadiness.driveType === 'disconnected'
+                            ? 'Disconnected'
+                            : 'Pending inspection'}
+                    </p>
+                    {transferReadiness.oauthReauthorizationRequired && (
+                      <p className="text-amber-700 dark:text-amber-300">
+                        The new Company Admin will need to connect/authorize their Google Drive account after transfer.
+                      </p>
+                    )}
+                    {(transferReadiness.warnings || []).map((w, i) => (
+                      <p key={i} className="text-slate-600 dark:text-slate-300">{w}</p>
+                    ))}
+                    {(transferReadiness.blockers || []).map((b, i) => (
+                      <p key={i} className="text-red-600 dark:text-red-400 font-medium">{b}</p>
+                    ))}
+                  </div>
+                )}
+                {transferRequiresReauth && (
+                  <div
+                    data-testid="transfer-reauth-banner"
+                    className="p-2.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/60 space-y-2"
+                  >
+                    <p className="font-medium text-amber-900 dark:text-amber-100">
+                      Your session authentication is older than 15 minutes. Verify your identity to proceed.
+                    </p>
+                    <button
+                      type="button"
+                      data-testid="transfer-reauth-btn"
+                      disabled={transferReauthenticating}
+                      onClick={() => void handleReauthenticateForTransfer()}
+                      className="h-7 px-3 text-xs font-semibold text-white bg-amber-700 hover:bg-amber-800 disabled:opacity-50 rounded-md cursor-pointer"
+                    >
+                      {transferReauthenticating ? 'Verifying...' : 'Re-authenticate Now'}
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+
+            {transferStep === 'initiated' && transferSession && (
+              <>
                 <div
-                  role="alert"
-                  className="p-2.5 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 rounded-lg text-xs text-red-700 dark:text-red-300"
+                  data-testid="transfer-step2-details"
+                  className="rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 p-2.5 space-y-1"
                 >
-                  {transferError}
+                  <p className="font-semibold text-blue-900 dark:text-blue-100">
+                    Single-use transfer token issued ({transferSession.transferId})
+                  </p>
+                  {transferSession.confirmTokenExpiresAt && (
+                    <p className="text-blue-800 dark:text-blue-200">
+                      Expires at: {new Date(transferSession.confirmTokenExpiresAt).toLocaleTimeString()}
+                    </p>
+                  )}
+                  <p className="text-blue-800 dark:text-blue-200">
+                    Once confirmed, your account becomes Company Staff immediately and only the new owner can manage billing, team seats, or reverse this transfer.
+                  </p>
                 </div>
-              )}
-            </div>
-            <div className="shrink-0 px-5 py-3 bg-slate-50 dark:bg-slate-950/60 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2">
+                <div>
+                  <label
+                    htmlFor="transfer-ownership-confirm-input"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Type <span className="font-mono font-bold text-slate-900 dark:text-slate-100">TRANSFER</span> to confirm
+                  </label>
+                  <input
+                    id="transfer-ownership-confirm-input"
+                    type="text"
+                    data-testid="transfer-ownership-confirm-input"
+                    value={transferConfirmText}
+                    onChange={(e) => setTransferConfirmText(e.target.value)}
+                    placeholder="TRANSFER"
+                    className="w-full h-9 px-3 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:border-blue-600"
+                  />
+                </div>
+              </>
+            )}
+
+            {transferStep === 'sync_pending' && transferSession && (
+              <div
+                data-testid="transfer-sync-pending-panel"
+                className="rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/50 p-3 space-y-2"
+              >
+                <div className="flex items-center gap-2 font-semibold text-amber-900 dark:text-amber-100">
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                  <span>
+                    PostgreSQL transfer recorded ({transferSession.status}), awaiting Firestore & Firebase Auth synchronization
+                  </span>
+                </div>
+                <p className="text-amber-800 dark:text-amber-200">
+                  Sync status: <span className="font-mono">{transferSession.firestoreSyncStatus}</span>
+                  {typeof transferSession.retryCount === 'number' && transferSession.retryCount > 0
+                    ? ` · Attempts: ${transferSession.retryCount}`
+                    : ''}
+                </p>
+                {transferSession.failureDetail && (
+                  <p className="text-red-700 dark:text-red-300">
+                    Last sync error: {transferSession.failureDetail}
+                  </p>
+                )}
+                <p className="text-amber-800 dark:text-amber-200">
+                  Company Admin actions remain locked for safety until Firestore permissions and custom claims finish synchronizing. You can retry now or wait for automatic background reconciliation.
+                </p>
+              </div>
+            )}
+
+            {transferError && (
+              <div
+                role="alert"
+                data-testid="transfer-error-banner"
+                className="p-2.5 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 rounded-lg text-xs text-red-700 dark:text-red-300"
+              >
+                {transferError}
+                {transferErrorCode && (
+                  <span className="block font-mono text-[11px] opacity-80 mt-0.5">
+                    Code: {transferErrorCode}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+          <div className="shrink-0 px-5 py-3 bg-slate-50 dark:bg-slate-950/60 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2">
+            <button
+              type="button"
+              disabled={transferringOwnership || transferRetryingSync}
+              onClick={() => {
+                setTransferCandidate(null);
+                resetTransferModalState();
+              }}
+              className="h-8 px-3 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-900 cursor-pointer"
+            >
+              {transferStep === 'sync_pending' ? 'Close' : 'Cancel'}
+            </button>
+
+            {transferStep === 'readiness' && (
               <button
                 type="button"
-                disabled={transferringOwnership}
-                onClick={() => setTransferCandidate(null)}
-                className="h-8 px-3 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-900 cursor-pointer"
+                data-testid="initiate-transfer-ownership-btn"
+                disabled={
+                  transferringOwnership ||
+                  Boolean(transferReadiness?.loading) ||
+                  transferReadiness?.eligible === false
+                }
+                onClick={() => void handleInitiateAdminTransfer()}
+                className="h-8 px-3.5 text-xs font-semibold text-white bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-700 disabled:opacity-40 rounded-lg cursor-pointer"
               >
-                Cancel
+                {transferringOwnership ? 'Initiating...' : 'Initiate Transfer'}
               </button>
+            )}
+
+            {transferStep === 'initiated' && (
               <button
                 type="button"
                 data-testid="confirm-transfer-ownership-btn"
                 disabled={transferConfirmText.trim() !== 'TRANSFER' || transferringOwnership}
-                onClick={async () => {
-                  if (!transferCandidate) return;
-                  setTransferError(null);
-                  setTransferringOwnership(true);
-                  try {
-                    await actions.transferOwnership(transferCandidate.uid);
-                    setTransferNotice(
-                      `Ownership transferred to ${transferCandidate.displayName} (${transferCandidate.email}).`
-                    );
-                    setTransferCandidate(null);
-                  } catch (err) {
-                    setTransferError(
-                      err instanceof Error
-                        ? err.message
-                        : 'Unable to transfer workspace ownership.'
-                    );
-                  } finally {
-                    setTransferringOwnership(false);
-                  }
-                }}
+                onClick={() => void handleConfirmAdminTransfer()}
                 className="h-8 px-3.5 text-xs font-semibold text-white bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-700 disabled:opacity-40 rounded-lg cursor-pointer"
               >
-                {transferringOwnership ? 'Transferring...' : 'Confirm Transfer'}
+                {transferringOwnership ? 'Confirming...' : 'Confirm Transfer'}
               </button>
-            </div>
+            )}
+
+            {transferStep === 'sync_pending' && (
+              <button
+                type="button"
+                data-testid="retry-transfer-sync-btn"
+                disabled={transferRetryingSync}
+                onClick={() => void handleRetryTransferSync()}
+                className="h-8 px-3.5 text-xs font-semibold text-white bg-amber-600 hover:bg-amber-700 disabled:opacity-40 rounded-lg cursor-pointer"
+              >
+                {transferRetryingSync ? 'Retrying Sync...' : 'Retry Sync Now'}
+              </button>
+            )}
+          </div>
         </AccessibleDialog>
       )}
 

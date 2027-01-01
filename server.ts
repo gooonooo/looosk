@@ -163,6 +163,7 @@ import {
   BillingPersistenceStore,
   createFirebaseBillingStore,
   DodoWebhookPayload,
+  ExternalAuthoritySyncError,
   getAdminFirestore,
   getWorkspaceAccessStatus,
   purgeWorkspaceSeededRecords,
@@ -171,6 +172,14 @@ import {
   verifyStandardWebhookSignature,
 } from './src/lib/dodoBilling.ts';
 import type { PurgeSeededSummary } from './src/lib/seededCleanup.ts';
+import {
+  DRIVE_PROTECTION_EXPLANATION,
+  DriveDeleteProtectedError,
+  inspectGoogleDrivePermissionCapabilities,
+  logDriveProtectionEvent,
+  PROTECTED_DRIVE_RESOURCE_TYPES,
+  resolveEffectiveDriveDeletePolicy,
+} from './src/lib/driveProtectionPolicy.ts';
 import {
   getMasterAdminHost,
   isMasterAdminHostRequest,
@@ -328,6 +337,41 @@ import {
 } from './src/lib/stage2DriveSyncEngine.ts';
 import { createSyncApiRouter } from './src/lib/syncApiRouter.ts';
 import { resolveDrivePersistenceIdleConfig } from './src/lib/drivePersistenceConfig.ts';
+import {
+  createWorkspaceLifecycleService,
+  WorkspaceLifecycleError,
+} from './src/lib/workspaceLifecycleService.ts';
+import {
+  createWorkspaceInviteService,
+  WorkspaceInviteError,
+} from './src/lib/workspaceInviteService.ts';
+import {
+  createAdminTransferService,
+  AdminTransferError,
+  validateVerifiedAuthTime,
+} from './src/lib/adminTransferService.ts';
+import {
+  createDriveHandoverService,
+  DriveHandoverError,
+  type DriveHandoverAdapter,
+  type DriveHandoverMigration,
+} from './src/lib/driveHandoverService.ts';
+import {
+  createGoogleDriveHandoverAdapter,
+  HANDOVER_DEST_TOKEN_UID_PREFIX,
+  HANDOVER_SOURCE_TOKEN_UID_PREFIX,
+  GOOGLE_DRIVE_BYOS_OAUTH_SCOPE,
+  describeDriveFileScopeCompatibility,
+} from './src/lib/googleDriveHandoverAdapter.ts';
+import {
+  createStaffDepartureDriveService,
+  StaffDepartureError,
+} from './src/lib/staffDepartureDriveService.ts';
+import {
+  createWorkspaceAuthorityOutboxService,
+  type AuthoritySyncStepOutcome,
+  type WorkspaceAuthorityOutboxService,
+} from './src/lib/workspaceAuthorityOutboxService.ts';
 import { validateProductionSecrets } from './src/lib/productionSecurityConfig.ts';
 import { globalSyncTimingRecorder } from './src/lib/syncTimingTelemetry.ts';
 import {
@@ -484,6 +528,7 @@ export interface CreateAppOptions {
   aiQueueManager?: AiQueueManager;
   aiChatOptions?: AiChatServiceOptions;
   handoverPersistenceStore?: HandoverPersistenceStore;
+  driveHandoverAdapterFactory?: (migration: DriveHandoverMigration) => DriveHandoverAdapter;
   tallyReceiptStore?: TallySupportReceiptStore;
   tallyConfigStore?: TallyConfigStore;
   tallyConfig?: {
@@ -523,6 +568,20 @@ export interface CreateAppOptions {
   workspaceDriveProvisioner?: ReturnType<typeof createWorkspaceDriveProvisioner>;
   driveIdentityRegistry?: DriveIdentityRegistry;
   oauthPendingStateStore?: OAuthPendingStateStore;
+  syncAdminTransferExternal?: (params: {
+    transferId: string;
+    workspaceId: string;
+    previousAdminUid: string;
+    newAdminUid: string;
+    actorUid: string;
+  }) => Promise<Partial<AuthoritySyncStepOutcome> | void>;
+  revokeStaffExternal?: (params: {
+    departureId: string;
+    workspaceId: string;
+    departingStaffUid: string;
+    actorUid: string;
+    reason?: string;
+  }) => Promise<Partial<AuthoritySyncStepOutcome> | void>;
 }
 
 const workspaceBootstrapSchema = z
@@ -1826,6 +1885,44 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
             invalidateWorkspaceAccessCache(result.workspaceId);
             invalidateTeamBillingSyncCache(result.workspaceId);
           }
+          // Phase 1: idempotently provision company workspace record in PostgreSQL on verified plan payment
+          if (
+            eventType.toLowerCase() === 'payment.succeeded' &&
+            postgresExecutor &&
+            ((payload.data?.metadata?.addonType ?? 'plan') === 'plan')
+          ) {
+            const d = payload.data || {};
+            const dRecord = d as Record<string, unknown>;
+            const meta = (d.metadata || {}) as Record<string, unknown>;
+            const customer =
+              dRecord.customer && typeof dRecord.customer === 'object'
+                ? (dRecord.customer as Record<string, unknown>)
+                : {};
+            const payId = String(d.payment_id || webhookId || '').trim();
+            const purchaserUid = String(meta.purchaserUid || meta.uid || result.workspaceId || '').trim();
+            if (payId && purchaserUid && Number(d.total_amount ?? 0) > 0 && !Boolean(d.is_trial)) {
+              const lifecycle = createWorkspaceLifecycleService(postgresExecutor);
+              try {
+                await ensurePgMigrations();
+                await lifecycle.createCompanyWorkspaceFromVerifiedPayment({
+                  paymentId: payId,
+                  paymentStatus: 'succeeded',
+                  purchaserUid,
+                  purchaserEmail: String(meta.email || customer.email || '').trim(),
+                  purchaserDisplayName: String(meta.name || customer.name || '').trim(),
+                  workspaceName: String(meta.workspaceName || meta.companyName || '').trim(),
+                  planKey: String(meta.tier || meta.plan || 'starter'),
+                  seatLimit: Math.max(0, Number(meta.seatLimit ?? meta.seats ?? 0) || 0),
+                  preferredWorkspaceId: String(meta.workspaceId || result.workspaceId || '').trim() || undefined,
+                });
+              } catch (lifecycleErr) {
+                console.warn(
+                  '[lifecycle] Deferred PG workspace activation after webhook:',
+                  redactSecretsForLog(lifecycleErr instanceof Error ? lifecycleErr.message : String(lifecycleErr))
+                );
+              }
+            }
+          }
         }
         res.status(200).json({
           ok: true,
@@ -2445,6 +2542,21 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     });
   let workspaceDriveRepositoryRef: WorkspaceDriveRepository | null = null;
   let driveIdentityRegistryRef: DriveIdentityRegistry | null = null;
+  let syncHubRef: PostgresSyncHub | null = null;
+  const resolveWorkspaceDriveDeletePolicy = async (workspaceId: string) => {
+    let workspaceOverride: unknown = null;
+    if (syncHubRef) {
+      try {
+        const latest = await syncHubRef.getLatestWorkspaceSettingsRecord(workspaceId);
+        if (latest?.data && 'allowCustomerDriveDelete' in latest.data) {
+          workspaceOverride = latest.data.allowCustomerDriveDelete;
+        }
+      } catch {
+        // Fail safe to env default (false when unset/invalid)
+      }
+    }
+    return resolveEffectiveDriveDeletePolicy({ workspaceOverride });
+  };
   const serverByosBroker =
     options.byosBroker ??
     createServerByosBroker({
@@ -2454,6 +2566,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       getOAuthCreds,
       getStage2DriveRepository: () => workspaceDriveRepositoryRef,
       getDriveIdentityRegistry: () => driveIdentityRegistryRef,
+      checkDeletePolicy: resolveWorkspaceDriveDeletePolicy,
       onNeedsReconnect: async (wsId, reason) => {
         if (workspaceDriveRepositoryRef) {
           await workspaceDriveRepositoryRef
@@ -2539,9 +2652,30 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   }
 
-  // Stage 2: Workspace-rooted Google Drive canonical folder ID registry backed by PostgreSQL
+  const workspaceAuthorityOutboxService: WorkspaceAuthorityOutboxService | null = postgresExecutor
+    ? createWorkspaceAuthorityOutboxService(postgresExecutor)
+    : null;
   const workspaceDriveRepository: WorkspaceDriveRepository | null = postgresExecutor
     ? new WorkspaceDriveRepository(postgresExecutor)
+    : null;
+  const workspaceLifecycleService = postgresExecutor
+    ? createWorkspaceLifecycleService(postgresExecutor)
+    : null;
+  const workspaceInviteService = postgresExecutor
+    ? createWorkspaceInviteService(postgresExecutor)
+    : null;
+  const adminTransferService = postgresExecutor
+    ? createAdminTransferService(postgresExecutor, {
+        outboxService: workspaceAuthorityOutboxService ?? undefined,
+      })
+    : null;
+  const driveHandoverService = postgresExecutor
+    ? createDriveHandoverService(postgresExecutor)
+    : null;
+  const staffDepartureDriveService = postgresExecutor
+    ? createStaffDepartureDriveService(postgresExecutor, {
+        outboxService: workspaceAuthorityOutboxService ?? undefined,
+      })
     : null;
   workspaceDriveRepositoryRef = workspaceDriveRepository;
 
@@ -2568,6 +2702,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
             ? (lockKey, fn) => postgresExecutor.withAdvisoryLock(lockKey, fn)
             : undefined,
           identityRegistry: driveIdentityRegistry,
+          checkDeletePolicy: resolveWorkspaceDriveDeletePolicy,
           getLegacyRootFolderId: async (wsId) => {
             const rec = await serverByosBroker.getFolderRegistry().getRecord(wsId).catch(() => null);
             return rec
@@ -2618,6 +2753,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       })
     : null;
   const postgresSyncHub = syncHub;
+  syncHubRef = syncHub;
   const syncSseBroker: SyncSseBroker | null = postgresExecutor
     ? (options.syncSseBroker ?? createSyncSseBroker())
     : null;
@@ -2776,6 +2912,266 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   app.locals.syncSseBroker = syncSseBroker;
   app.locals.cloudArchiveEngine = cloudArchiveEngine;
   app.locals.stage2DriveSyncEngine = stage2DriveSyncEngine;
+  app.locals.workspaceAuthorityOutboxService = workspaceAuthorityOutboxService;
+
+  const isExternalAdminTransferSyncConfigured = Boolean(
+    options.syncAdminTransferExternal ||
+      options.billingStore?.transferWorkspaceOwnership ||
+      hasFirebaseAdminCredentials()
+  );
+  const isExternalStaffRevokeConfigured = Boolean(
+    options.revokeStaffExternal ||
+      options.billingStore?.revokeWorkspaceMemberExternalAccess ||
+      hasFirebaseAdminCredentials()
+  );
+
+  const normalizeExternalTransferOutcome = (
+    raw: Partial<AuthoritySyncStepOutcome> | void
+  ): AuthoritySyncStepOutcome => {
+    if (!raw) {
+      return {
+        firestoreSynced: true,
+        claimsUpdated: true,
+        tokensRevoked: true,
+        oldAdminClaimsUpdated: true,
+        newAdminClaimsUpdated: true,
+        oldAdminTokensRevoked: true,
+        newAdminTokensRevoked: true,
+      };
+    }
+    const firestoreSynced = raw.firestoreSynced ?? true;
+    const oldAdminClaimsUpdated = raw.oldAdminClaimsUpdated ?? raw.claimsUpdated ?? true;
+    const newAdminClaimsUpdated = raw.newAdminClaimsUpdated ?? raw.claimsUpdated ?? true;
+    const oldAdminTokensRevoked = raw.oldAdminTokensRevoked ?? raw.tokensRevoked ?? true;
+    const newAdminTokensRevoked = raw.newAdminTokensRevoked ?? raw.tokensRevoked ?? true;
+    const claimsUpdated = oldAdminClaimsUpdated && newAdminClaimsUpdated;
+    const tokensRevoked = oldAdminTokensRevoked && newAdminTokensRevoked;
+    if (!raw.notConfigured && (!firestoreSynced || !claimsUpdated || !tokensRevoked)) {
+      throw new ExternalAuthoritySyncError(
+        !firestoreSynced
+          ? 'FIRESTORE_SYNC_INCOMPLETE'
+          : !claimsUpdated
+            ? 'FIREBASE_CLAIMS_UPDATE_FAILED'
+            : 'FIREBASE_TOKEN_REVOCATION_FAILED',
+        'External Firestore/Firebase authority synchronization did not complete cleanly.',
+        {
+          firestoreSynced,
+          claimsUpdated,
+          tokensRevoked,
+          oldAdminClaimsUpdated,
+          newAdminClaimsUpdated,
+          oldAdminTokensRevoked,
+          newAdminTokensRevoked,
+          failedStep: !firestoreSynced
+            ? 'firestore_sync'
+            : !claimsUpdated
+              ? 'custom_claims'
+              : 'revoke_refresh_tokens',
+        }
+      );
+    }
+    return {
+      firestoreSynced,
+      claimsUpdated,
+      tokensRevoked,
+      oldAdminClaimsUpdated,
+      newAdminClaimsUpdated,
+      oldAdminTokensRevoked,
+      newAdminTokensRevoked,
+      ...(raw.notConfigured ? { notConfigured: true } : {}),
+    };
+  };
+
+  if (workspaceAuthorityOutboxService) {
+    workspaceAuthorityOutboxService.registerHandlers({
+      syncAdminTransfer: async ({
+        transferId,
+        workspaceId,
+        previousAdminUid,
+        newAdminUid,
+        actorUid,
+      }) => {
+        let stepOutcome: AuthoritySyncStepOutcome;
+        if (options.syncAdminTransferExternal) {
+          stepOutcome = normalizeExternalTransferOutcome(
+            await options.syncAdminTransferExternal({
+              transferId,
+              workspaceId,
+              previousAdminUid,
+              newAdminUid,
+              actorUid,
+            })
+          );
+        } else if (
+          isExternalAdminTransferSyncConfigured &&
+          billingStore.transferWorkspaceOwnership
+        ) {
+          const res = await billingStore.transferWorkspaceOwnership({
+            workspaceId,
+            callerUid: previousAdminUid,
+            callerEmail: '',
+            callerName: 'Company Admin',
+            newOwnerUid: newAdminUid,
+          });
+          stepOutcome = normalizeExternalTransferOutcome({
+            firestoreSynced: res.firestoreSynced ?? true,
+            claimsUpdated: res.claimsUpdated ?? true,
+            tokensRevoked: res.tokensRevoked ?? true,
+            oldAdminClaimsUpdated: res.oldAdminClaimsUpdated,
+            newAdminClaimsUpdated: res.newAdminClaimsUpdated,
+            oldAdminTokensRevoked: res.oldAdminTokensRevoked,
+            newAdminTokensRevoked: res.newAdminTokensRevoked,
+          });
+        } else {
+          stepOutcome = {
+            firestoreSynced: false,
+            claimsUpdated: false,
+            tokensRevoked: false,
+            notConfigured: true,
+          };
+        }
+
+        const stage2Provisioner = await ensureWorkspaceDriveProvisionerReady().catch(() => null);
+        if (stage2Provisioner) {
+          try {
+            const tokenCtx = await serverByosBroker.getValidGoogleAccessToken(workspaceId);
+            await stage2Provisioner.replaceCompanyAdmin({
+              workspaceId,
+              newAdminUid,
+              googleAccountId: tokenCtx.email,
+              encryptedRefreshTokenReference: tokenCtx.tokenRef,
+              accessToken: tokenCtx.accessToken,
+            });
+          } catch {
+            await stage2Provisioner.repository
+              .markConnectionStatus(workspaceId, 'needs_reconnect', {
+                connectedByUserId: newAdminUid,
+                lastError:
+                  'Admin ownership transferred; reconnect Google Drive to verify new Admin folder.',
+              })
+              .catch(() => undefined);
+          }
+        }
+        syncSseBroker?.disconnectUser(workspaceId, previousAdminUid, 'permissions_changed');
+        return stepOutcome;
+      },
+
+      revokeStaffExternal: async ({
+        departureId,
+        workspaceId,
+        departingStaffUid,
+        actorUid,
+        reason,
+      }) => {
+        let stepOutcome: AuthoritySyncStepOutcome;
+        if (options.revokeStaffExternal) {
+          const raw = await options.revokeStaffExternal({
+            departureId,
+            workspaceId,
+            departingStaffUid,
+            actorUid,
+            reason,
+          });
+          if (!raw) {
+            stepOutcome = { firestoreSynced: true, claimsUpdated: true, tokensRevoked: true };
+          } else {
+            const firestoreSynced = raw.firestoreSynced ?? true;
+            const claimsUpdated = raw.claimsUpdated ?? true;
+            const tokensRevoked = raw.tokensRevoked ?? true;
+            if (!raw.notConfigured && (!firestoreSynced || !tokensRevoked)) {
+              throw new ExternalAuthoritySyncError(
+                !firestoreSynced
+                  ? 'FIRESTORE_REVOCATION_FAILED'
+                  : 'FIREBASE_TOKEN_REVOCATION_FAILED',
+                'External staff revocation failed a required step.',
+                {
+                  firestoreSynced,
+                  claimsUpdated,
+                  tokensRevoked,
+                  failedStep: !firestoreSynced ? 'firestore_sync' : 'revoke_refresh_tokens',
+                }
+              );
+            }
+            stepOutcome = {
+              firestoreSynced,
+              claimsUpdated,
+              tokensRevoked,
+              ...(raw.notConfigured ? { notConfigured: true } : {}),
+            };
+          }
+        } else if (
+          isExternalStaffRevokeConfigured &&
+          billingStore.revokeWorkspaceMemberExternalAccess
+        ) {
+          const res = await billingStore.revokeWorkspaceMemberExternalAccess({
+            workspaceId,
+            memberUid: departingStaffUid,
+            actorUid,
+            reason,
+          });
+          stepOutcome = {
+            firestoreSynced: res.firestoreRevoked,
+            claimsUpdated: res.claimsUpdated,
+            tokensRevoked: res.tokensRevoked,
+          };
+        } else {
+          stepOutcome = {
+            firestoreSynced: false,
+            claimsUpdated: false,
+            tokensRevoked: false,
+            notConfigured: true,
+          };
+        }
+
+        const existingTeamMember = teamHubService
+          .getOrSeedWorkspace(workspaceId)
+          .members.get(departingStaffUid);
+        if (existingTeamMember) {
+          try {
+            const nowIso = new Date().toISOString();
+            teamHubService.applyAuthoritativeHandoverMemberState(workspaceId, {
+              uid: departingStaffUid,
+              email: existingTeamMember.email,
+              displayName: existingTeamMember.displayName,
+              workspaceId,
+              companyId: workspaceId,
+              role: existingTeamMember.systemRole,
+              status: 'revoked',
+              handoverPending: false,
+              handoverOperationId: existingTeamMember.handoverOperationId ?? null,
+              handoverStage: existingTeamMember.handoverStage ?? null,
+              handoverReason: reason ?? existingTeamMember.handoverReason ?? null,
+              handoverSuspendedAt: existingTeamMember.handoverSuspendedAt ?? null,
+              handoverSuspendedByUid: existingTeamMember.handoverSuspendedByUid ?? null,
+              handoverReplacementUid: existingTeamMember.handoverReplacementUid ?? null,
+              handoverCompletedAt: existingTeamMember.handoverCompletedAt ?? null,
+              handoverCompletedByUid: existingTeamMember.handoverCompletedByUid ?? null,
+              updatedAt: nowIso,
+            });
+            await teamHubService.persistWorkspace(workspaceId).catch(() => undefined);
+          } catch {
+            // Non-fatal mirror update
+          }
+        }
+        syncSseBroker?.disconnectUser(workspaceId, departingStaffUid, 'access_revoked');
+        await syncHub?.revokeSseTicketsForUser(workspaceId, departingStaffUid).catch(() => undefined);
+        if (workspaceDriveProvisioner) {
+          await workspaceDriveProvisioner
+            .handleStaffDeparture({ workspaceId, departingUserId: departingStaffUid })
+            .catch(() => undefined);
+        }
+        return stepOutcome;
+      },
+
+      onWorkspaceAuthorityUpdated: (workspaceId) => {
+        invalidateMasterDirectoryCache();
+        invalidateWorkspaceAccessCache(workspaceId);
+        invalidateMemberAccessCache(workspaceId);
+        invalidateHandoverSnapshotCache(workspaceId);
+        invalidateTeamBillingSyncCache(workspaceId);
+      },
+    });
+  }
 
   const shouldStartArchiveScheduler =
     options.startArchiveScheduler ??
@@ -2786,6 +3182,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   if (stage2DriveSyncEngine && shouldStartArchiveScheduler) {
     stage2DriveSyncEngine.startBackgroundScheduler();
   }
+  if (workspaceAuthorityOutboxService && shouldStartArchiveScheduler) {
+    workspaceAuthorityOutboxService.startBackgroundScheduler();
+    void workspaceAuthorityOutboxService.runDueRetriesOnce().catch(() => undefined);
+  }
   const masterTokenVerifier =
     options.verifyMasterToken ||
     options.firestoreApi?.verifyToken ||
@@ -2795,6 +3195,86 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     options.firestoreApi?.verifyTokenCritical ||
     options.firestoreApi?.verifyToken ||
     verifyFirebaseIdTokenRevoked;
+
+  const resolveAuthoritativePgAccess = async (
+    workspaceId: string,
+    callerUid: string
+  ): Promise<{
+    knownInPg: boolean;
+    memberAllowed: boolean;
+    adminAllowed: boolean;
+    hasPendingTransfer: boolean;
+    companyAdminUid?: string;
+    reason?: string;
+  }> => {
+    if (!postgresExecutor || !workspaceLifecycleService) {
+      return {
+        knownInPg: false,
+        memberAllowed: false,
+        adminAllowed: false,
+        hasPendingTransfer: false,
+      };
+    }
+    try {
+      await ensurePgMigrations();
+      const ws = await workspaceLifecycleService.getWorkspace(workspaceId);
+      if (!ws) {
+        return {
+          knownInPg: false,
+          memberAllowed: false,
+          adminAllowed: false,
+          hasPendingTransfer: false,
+        };
+      }
+      if (ws.subscriptionStatus === 'suspended' || ws.subscriptionStatus === 'expired') {
+        return {
+          knownInPg: true,
+          memberAllowed: false,
+          adminAllowed: false,
+          hasPendingTransfer: false,
+          companyAdminUid: ws.companyAdminUid,
+          reason:
+            ws.subscriptionStatus === 'expired'
+              ? 'WORKSPACE_EXPIRED'
+              : 'WORKSPACE_SUSPENDED',
+        };
+      }
+      const membership = await workspaceLifecycleService.getMembership(workspaceId, callerUid);
+      const memberAllowed = Boolean(membership && membership.status === 'active');
+      const txAuthority = adminTransferService
+        ? await adminTransferService.getWorkspaceTransferAuthorityState(workspaceId)
+        : { hasPendingSyncTransfer: false, pendingTransfer: null };
+      const adminAllowed = Boolean(
+        memberAllowed &&
+          membership?.role === 'company_admin' &&
+          ws.companyAdminUid === callerUid &&
+          !txAuthority.hasPendingSyncTransfer
+      );
+      return {
+        knownInPg: true,
+        memberAllowed,
+        adminAllowed,
+        hasPendingTransfer: txAuthority.hasPendingSyncTransfer,
+        companyAdminUid: ws.companyAdminUid,
+        reason: txAuthority.hasPendingSyncTransfer
+          ? 'ADMIN_TRANSFER_SYNC_PENDING'
+          : !memberAllowed
+            ? 'MEMBERSHIP_REVOKED_OR_MISSING'
+            : !adminAllowed
+              ? 'COMPANY_ADMIN_REQUIRED'
+              : undefined,
+      };
+    } catch {
+      // Fail closed when PG authority checks error on an initialized DB
+      return {
+        knownInPg: true,
+        memberAllowed: false,
+        adminAllowed: false,
+        hasPendingTransfer: true,
+        reason: 'PG_AUTHORITY_UNAVAILABLE',
+      };
+    }
+  };
 
   const resolveWorkspaceAccessState = async (
     workspaceId: string,
@@ -2918,6 +3398,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   ): Promise<boolean> => {
     if (caller.emailVerified && caller.admin === true) return true;
     if (caller.role === 'admin_staff') return false;
+
+    const pgAccess = await resolveAuthoritativePgAccess(workspaceId, caller.uid);
+    if (pgAccess.knownInPg) {
+      return pgAccess.memberAllowed;
+    }
+
     if (workspaceId === caller.uid && caller.role !== 'company_staff') return true;
 
     const cachedStatus = teamHubService.getMemberLiveStatus(workspaceId, caller.uid);
@@ -4679,7 +5165,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     ((cfg) => nodemailer.createTransport(cfg));
   const dnsLookup =
     options.dnsLookup ||
-    ((host: string) => dns.lookup(host, { all: true }));
+    ((host: string) => {
+      const d = (dns as any).default || dns;
+      const fn = d?.lookup || (dns as any).lookup;
+      if (typeof fn === 'function') return fn(host, { all: true });
+      throw new Error('DNS lookup unavailable');
+    });
 
   app.post('/api/email/smtp-send', requirePaidWorkspaceAccess, async (req, res) => {
     let cleanHost = '';
@@ -6398,7 +6889,370 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  // Atomic Company Admin Ownership Transfer (current company_admin -> active company_staff)
+  // Phase 1: Pure Personal Account Registration (never creates a company workspace or assigns company_admin)
+  app.post('/api/account/register-personal', authInviteRouteLimiter, async (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required (Bearer Firebase ID token).' });
+      return;
+    }
+    const caller = await masterTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: 'Invalid or expired authentication token.' });
+      return;
+    }
+    if (!workspaceLifecycleService) {
+      res.status(503).json({ error: 'Account lifecycle service requires PostgreSQL.' });
+      return;
+    }
+    const schema = z.object({ displayName: z.string().trim().max(120).optional() }).strict();
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid request payload.' });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const result = await workspaceLifecycleService.registerPersonalAccount({
+        uid: caller.uid,
+        email: caller.email,
+        displayName: parsed.data.displayName || caller.displayName,
+        emailVerified: caller.emailVerified,
+      });
+      res.status(result.created ? 201 : 200).json({ ok: true, ...result });
+    } catch (err) {
+      if (err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error('Personal account registration failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to register personal account.' });
+    }
+  });
+
+  // Phase 1: List authenticated user's personal account and active company workspace memberships
+  app.get('/api/account/workspaces', authInviteRouteLimiter, async (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const caller = await masterTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: 'Invalid or expired authentication token.' });
+      return;
+    }
+    if (!workspaceLifecycleService) {
+      res.status(503).json({ error: 'Account lifecycle service requires PostgreSQL.' });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const account = await workspaceLifecycleService.getAccount(caller.uid);
+      const workspaces = await workspaceLifecycleService.listUserWorkspaces(caller.uid);
+      res.status(200).json({
+        ok: true,
+        account,
+        activeWorkspaceId: account?.activeWorkspaceId ?? null,
+        scope: account?.activeWorkspaceId ? 'company' : 'personal',
+        workspaces,
+      });
+    } catch (err) {
+      if (err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error('List account workspaces failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to load workspaces.' });
+    }
+  });
+
+  // Phase 1: Server-side validated active workspace switching (null = personal scope)
+  app.post('/api/account/active-workspace', authInviteRouteLimiter, async (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: 'Invalid or expired authentication token.' });
+      return;
+    }
+    if (!workspaceLifecycleService) {
+      res.status(503).json({ error: 'Account lifecycle service requires PostgreSQL.' });
+      return;
+    }
+    const schema = z
+      .object({ targetWorkspaceId: z.string().trim().min(1).max(128).nullable() })
+      .strict();
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid workspace selection.' });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const switched = await workspaceLifecycleService.switchActiveWorkspace({
+        uid: caller.uid,
+        targetWorkspaceId: parsed.data.targetWorkspaceId,
+      });
+      res.status(200).json({ ok: true, ...switched });
+    } catch (err) {
+      if (err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error('Active workspace switch failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to switch workspace.' });
+    }
+  });
+
+  // Phase 2: Hashed Invitation Codes (Admin create/list/revoke, Staff preview & confirm join)
+  app.post('/api/invites/codes', authInviteRouteLimiter, async (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: 'Invalid or expired authentication token.' });
+      return;
+    }
+    if (!caller.emailVerified) {
+      res.status(403).json({ error: 'Verify your email address before creating invitation codes.' });
+      return;
+    }
+    if (!workspaceInviteService) {
+      res.status(503).json({ error: 'Invitation code service requires PostgreSQL.' });
+      return;
+    }
+    const schema = z
+      .object({
+        workspaceId: z.string().trim().min(1).max(128),
+        boundEmail: z.string().trim().email().max(200).nullable().optional(),
+        maxUses: z.number().int().min(1).max(500).optional(),
+        expiresInDays: z.number().int().min(1).max(90).optional(),
+      })
+      .strict();
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid invitation payload.' });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const pgAccess = await resolveAuthoritativePgAccess(parsed.data.workspaceId, caller.uid);
+      if (pgAccess.knownInPg && !pgAccess.adminAllowed) {
+        res.status(403).json({
+          error: 'Forbidden: active Company Admin authority is required to create invitation codes.',
+          code: pgAccess.reason || 'COMPANY_ADMIN_REQUIRED',
+        });
+        return;
+      }
+      const created = await workspaceInviteService.createInviteCode({
+        workspaceId: parsed.data.workspaceId,
+        callerUid: caller.uid,
+        boundEmail: parsed.data.boundEmail ?? null,
+        maxUses: parsed.data.maxUses,
+        expiresInDays: parsed.data.expiresInDays,
+      });
+      res.status(201).json({ ok: true, ...created });
+    } catch (err) {
+      if (err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error('Create invite code failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to create invitation code.' });
+    }
+  });
+
+  app.get('/api/invites/codes/:workspaceId', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!workspaceId) {
+      res.status(400).json({ error: 'workspaceId is required.' });
+      return;
+    }
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: 'Invalid or expired authentication token.' });
+      return;
+    }
+    if (!workspaceInviteService) {
+      res.status(503).json({ error: 'Invitation code service requires PostgreSQL.' });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const pgAccess = await resolveAuthoritativePgAccess(workspaceId, caller.uid);
+      if (pgAccess.knownInPg && !pgAccess.adminAllowed) {
+        res.status(403).json({
+          error: 'Forbidden: active Company Admin authority is required to list invitation codes.',
+          code: pgAccess.reason || 'COMPANY_ADMIN_REQUIRED',
+        });
+        return;
+      }
+      const invites = await workspaceInviteService.listInviteCodes({
+        workspaceId,
+        callerUid: caller.uid,
+      });
+      res.status(200).json({ ok: true, invites });
+    } catch (err) {
+      if (err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error('List invite codes failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to list invitation codes.' });
+    }
+  });
+
+  app.post('/api/invites/codes/:inviteId/revoke', authInviteRouteLimiter, async (req, res) => {
+    const inviteId = String(req.params.inviteId || '').trim();
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: 'Invalid or expired authentication token.' });
+      return;
+    }
+    if (!workspaceInviteService) {
+      res.status(503).json({ error: 'Invitation code service requires PostgreSQL.' });
+      return;
+    }
+    const schema = z.object({ workspaceId: z.string().trim().min(1).max(128) }).strict();
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'workspaceId is required.' });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const pgAccess = await resolveAuthoritativePgAccess(parsed.data.workspaceId, caller.uid);
+      if (pgAccess.knownInPg && !pgAccess.adminAllowed) {
+        res.status(403).json({
+          error: 'Forbidden: active Company Admin authority is required to revoke invitation codes.',
+          code: pgAccess.reason || 'COMPANY_ADMIN_REQUIRED',
+        });
+        return;
+      }
+      const invite = await workspaceInviteService.revokeInviteCode({
+        inviteId,
+        workspaceId: parsed.data.workspaceId,
+        callerUid: caller.uid,
+      });
+      res.status(200).json({ ok: true, invite });
+    } catch (err) {
+      if (err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error('Revoke invite code failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to revoke invitation code.' });
+    }
+  });
+
+  app.post('/api/invites/validate', authInviteRouteLimiter, async (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: 'Invalid or expired authentication token.' });
+      return;
+    }
+    if (!workspaceInviteService) {
+      res.status(503).json({ error: 'Invitation code service requires PostgreSQL.' });
+      return;
+    }
+    const schema = z.object({ code: z.string().trim().min(4).max(64) }).strict();
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Enter a valid invitation code.' });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const preview = await workspaceInviteService.validateInviteCode({
+        code: parsed.data.code,
+        callerUid: caller.uid,
+        callerEmail: caller.email,
+      });
+      res.status(200).json({ ok: true, ...preview });
+    } catch (err) {
+      if (err instanceof WorkspaceInviteError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error('Validate invite code failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to validate invitation code.' });
+    }
+  });
+
+  app.post('/api/invites/join', authInviteRouteLimiter, async (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: 'Invalid or expired authentication token.' });
+      return;
+    }
+    if (!workspaceInviteService) {
+      res.status(503).json({ error: 'Invitation code service requires PostgreSQL.' });
+      return;
+    }
+    const schema = z.object({ code: z.string().trim().min(4).max(64) }).strict();
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Enter a valid invitation code.' });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const joined = await workspaceInviteService.joinWithInviteCode({
+        code: parsed.data.code,
+        callerUid: caller.uid,
+        callerEmail: caller.email,
+        callerDisplayName: caller.displayName,
+        emailVerified: caller.emailVerified,
+      });
+      invalidateWorkspaceAccessCache(joined.workspace.workspaceId);
+      invalidateMemberAccessCache(joined.workspace.workspaceId);
+      res.status(joined.alreadyMember ? 200 : 201).json({ ok: true, ...joined });
+    } catch (err) {
+      if (err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error('Join company with invite code failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to join company workspace.' });
+    }
+  });
+
+  // Atomic Company Admin Ownership Transfer (enforces recent auth, PG invariants, Drive readiness, & outbox sync)
   app.post('/api/workspaces/:workspaceId/transfer-ownership', authInviteRouteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     if (!isValidFirestoreId(workspaceId)) {
@@ -6420,8 +7274,16 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.status(403).json({ error: 'Verify your email address before transferring ownership.' });
       return;
     }
-    if (caller.role === 'company_staff') {
+    if (caller.role === 'company_staff' || caller.role === 'admin_staff') {
       res.status(403).json({ error: 'Forbidden: only the Company Admin can transfer ownership.' });
+      return;
+    }
+    const authTimeCheck = validateVerifiedAuthTime(caller.authTime);
+    if (!authTimeCheck.valid) {
+      res.status(403).json({
+        code: 'STEP_UP_AUTH_REQUIRED',
+        error: 'Please re-authenticate within the last 15 minutes before transferring Company Admin ownership.',
+      });
       return;
     }
     const parsed = transferOwnershipSchema.safeParse(req.body);
@@ -6431,48 +7293,94 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       });
       return;
     }
-    if (!billingStore.transferWorkspaceOwnership) {
-      res.status(501).json({ error: 'Ownership transfer handler is not configured.' });
-      return;
-    }
     try {
-      const result = await billingStore.transferWorkspaceOwnership({
-        workspaceId,
-        callerUid: caller.uid,
-        callerEmail: caller.email,
-        callerName: caller.email.split('@')[0] || 'Company Admin',
-        newOwnerUid: parsed.data.newOwnerUid,
-      });
-      // Stage 2: Preserve workspace root, Members, WorkspaceShared, and all member folder IDs across Admin handover
-      const stage2Provisioner = await ensureWorkspaceDriveProvisionerReady();
-      if (stage2Provisioner) {
-        try {
-          const tokenCtx = await serverByosBroker.getValidGoogleAccessToken(workspaceId);
-          await stage2Provisioner.replaceCompanyAdmin({
+      let handledViaPgTransfer = false;
+      if (adminTransferService && workspaceLifecycleService) {
+        await ensurePgMigrations();
+        const wsRecord = await workspaceLifecycleService.getWorkspace(workspaceId);
+        if (wsRecord) {
+          handledViaPgTransfer = true;
+          const initiated = await adminTransferService.initiateTransfer({
             workspaceId,
-            newAdminUid: parsed.data.newOwnerUid,
-            googleAccountId: tokenCtx.email,
-            encryptedRefreshTokenReference: tokenCtx.tokenRef,
-            accessToken: tokenCtx.accessToken,
+            callerUid: caller.uid,
+            proposedAdminUid: parsed.data.newOwnerUid,
+            verifiedAuthTimeSec: caller.authTime,
           });
-        } catch {
-          // If Drive is disconnected or needs reconnect, still record the new admin on PG metadata if present
-          await stage2Provisioner.repository
-            .markConnectionStatus(workspaceId, 'needs_reconnect', {
-              connectedByUserId: parsed.data.newOwnerUid,
-              lastError: 'Admin ownership transferred; reconnect Google Drive to verify new Admin folder.',
-            })
-            .catch(() => undefined);
+          const transfer = await adminTransferService.confirmTransfer({
+            workspaceId,
+            callerUid: caller.uid,
+            transferId: initiated.transfer.id,
+            confirmToken: initiated.confirmToken,
+            useRegisteredOutboxHandler: true,
+          });
+          invalidateMasterDirectoryCache();
+          invalidateWorkspaceAccessCache(workspaceId);
+          invalidateMemberAccessCache(workspaceId);
+          invalidateTeamBillingSyncCache(workspaceId);
+          res.status(transfer.status === 'completed' ? 200 : 202).json({
+            ok: true,
+            workspaceId,
+            previousOwnerUid: transfer.previousAdminUid,
+            newOwnerUid: transfer.proposedAdminUid,
+            transfer,
+          });
+          return;
         }
       }
-      invalidateMasterDirectoryCache();
-      invalidateWorkspaceAccessCache(workspaceId);
-      invalidateMemberAccessCache(workspaceId);
-      invalidateTeamBillingSyncCache(workspaceId);
-      res.status(200).json(result);
+
+      if (!handledViaPgTransfer) {
+        if (!billingStore.transferWorkspaceOwnership) {
+          res.status(501).json({ error: 'Ownership transfer handler is not configured.' });
+          return;
+        }
+        const result = await billingStore.transferWorkspaceOwnership({
+          workspaceId,
+          callerUid: caller.uid,
+          callerEmail: caller.email,
+          callerName: caller.email.split('@')[0] || 'Company Admin',
+          newOwnerUid: parsed.data.newOwnerUid,
+        });
+        const stage2Provisioner = await ensureWorkspaceDriveProvisionerReady();
+        if (stage2Provisioner) {
+          try {
+            const tokenCtx = await serverByosBroker.getValidGoogleAccessToken(workspaceId);
+            await stage2Provisioner.replaceCompanyAdmin({
+              workspaceId,
+              newAdminUid: parsed.data.newOwnerUid,
+              googleAccountId: tokenCtx.email,
+              encryptedRefreshTokenReference: tokenCtx.tokenRef,
+              accessToken: tokenCtx.accessToken,
+            });
+          } catch {
+            await stage2Provisioner.repository
+              .markConnectionStatus(workspaceId, 'needs_reconnect', {
+                connectedByUserId: parsed.data.newOwnerUid,
+                lastError: 'Admin ownership transferred; reconnect Google Drive to verify new Admin folder.',
+              })
+              .catch(() => undefined);
+          }
+        }
+        invalidateMasterDirectoryCache();
+        invalidateWorkspaceAccessCache(workspaceId);
+        invalidateMemberAccessCache(workspaceId);
+        invalidateTeamBillingSyncCache(workspaceId);
+        res.status(200).json(result);
+      }
     } catch (err) {
-      if (err instanceof BillingHttpError) {
-        res.status(err.status).json({ error: err.message });
+      if (err instanceof ExternalAuthoritySyncError) {
+        res.status(err.status).json({
+          error: err.message,
+          code: err.code || 'EXTERNAL_SYNC_FAILED',
+          retryable: err.retryable,
+          details: err.details,
+        });
+        return;
+      }
+      if (err instanceof BillingHttpError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({
+          error: err.message,
+          ...(err instanceof WorkspaceLifecycleError ? { code: err.code } : {}),
+        });
         return;
       }
       console.error(
@@ -6480,6 +7388,1026 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         redactSecretsForLog(err instanceof Error ? err.message : String(err))
       );
       res.status(500).json({ error: 'Unable to transfer workspace ownership right now.' });
+    }
+  });
+
+  // Phase 3: 2-Step Company Admin Transfer (readiness, initiate, confirm, status, retry-sync)
+  app.get('/api/workspace/:workspaceId/admin/transfer/readiness', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const proposedAdminUid = String(req.query.proposedAdminUid || '').trim();
+    if (!isValidFirestoreId(workspaceId) || !proposedAdminUid) {
+      res.status(400).json({ error: 'workspaceId and proposedAdminUid are required.' });
+      return;
+    }
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
+    if (!caller || !caller.emailVerified) {
+      res.status(403).json({ error: 'Verified authentication is required.' });
+      return;
+    }
+    if (!adminTransferService) {
+      res.status(503).json({ error: 'Company Admin transfer service requires PostgreSQL.' });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const readiness = await adminTransferService.checkReadiness({
+        workspaceId,
+        callerUid: caller.uid,
+        proposedAdminUid,
+      });
+      res.status(200).json({ ok: true, ...readiness });
+    } catch (err) {
+      if (err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error('Admin transfer readiness check failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to check transfer readiness.' });
+    }
+  });
+
+  app.post('/api/workspace/:workspaceId/admin/transfer/initiate', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
+    if (!caller || !caller.emailVerified) {
+      res.status(403).json({ error: 'Verified authentication is required.' });
+      return;
+    }
+    if (!adminTransferService) {
+      res.status(503).json({ error: 'Company Admin transfer service requires PostgreSQL.' });
+      return;
+    }
+    // Strictly reject client-supplied recentAuthAtIso; recent auth MUST come from verified Firebase auth_time.
+    const schema = z
+      .object({
+        proposedAdminUid: z.string().trim().min(1).max(128),
+        idempotencyKey: z.string().trim().min(1).max(120).optional(),
+      })
+      .strict();
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid transfer initiation payload.' });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const initiated = await adminTransferService.initiateTransfer({
+        workspaceId,
+        callerUid: caller.uid,
+        proposedAdminUid: parsed.data.proposedAdminUid,
+        verifiedAuthTimeSec: caller.authTime,
+        idempotencyKey: parsed.data.idempotencyKey ?? null,
+      });
+      res.status(201).json({ ok: true, ...initiated });
+    } catch (err) {
+      if (err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error('Admin transfer initiate failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to initiate Company Admin transfer.' });
+    }
+  });
+
+  app.post('/api/workspace/:workspaceId/admin/transfer/confirm', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
+    if (!caller || !caller.emailVerified) {
+      res.status(403).json({ error: 'Verified authentication is required.' });
+      return;
+    }
+    if (!adminTransferService) {
+      res.status(503).json({ error: 'Company Admin transfer service requires PostgreSQL.' });
+      return;
+    }
+    const schema = z
+      .object({
+        transferId: z.string().trim().min(1).max(128),
+        confirmToken: z.string().trim().min(8).max(256),
+      })
+      .strict();
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'transferId and confirmToken are required.' });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const transfer = await adminTransferService.confirmTransfer({
+        workspaceId,
+        callerUid: caller.uid,
+        transferId: parsed.data.transferId,
+        confirmToken: parsed.data.confirmToken,
+        useRegisteredOutboxHandler: true,
+      });
+      invalidateMasterDirectoryCache();
+      invalidateWorkspaceAccessCache(workspaceId);
+      invalidateMemberAccessCache(workspaceId);
+      invalidateTeamBillingSyncCache(workspaceId);
+      res.status(200).json({ ok: true, transfer });
+    } catch (err) {
+      if (err instanceof AdminTransferError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error('Admin transfer confirm failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to confirm Company Admin transfer.' });
+    }
+  });
+
+  app.get('/api/workspace/:workspaceId/admin/transfer/:transferId', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const transferId = String(req.params.transferId || '').trim();
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: 'Invalid or expired authentication token.' });
+      return;
+    }
+    if (!adminTransferService) {
+      res.status(503).json({ error: 'Company Admin transfer service requires PostgreSQL.' });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const transfer = await adminTransferService.getTransferStatus({
+        workspaceId,
+        callerUid: caller.uid,
+        transferId,
+      });
+      const outboxItem = workspaceAuthorityOutboxService
+        ? await workspaceAuthorityOutboxService
+            .getOutboxItemByEntity('admin_transfer_sync', workspaceId, transferId)
+            .catch(() => null)
+        : null;
+      res.status(200).json({
+        ok: true,
+        transfer,
+        outbox: outboxItem
+          ? {
+              status: outboxItem.status,
+              attempts: outboxItem.attempts,
+              maxAttempts: outboxItem.maxAttempts,
+              nextRetryAt: outboxItem.nextRetryAt,
+              lastAttemptAt: outboxItem.lastAttemptAt,
+              lastErrorCode: outboxItem.lastErrorCode,
+            }
+          : null,
+      });
+    } catch (err) {
+      if (err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error('Admin transfer status failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to load transfer status.' });
+    }
+  });
+
+  app.post('/api/workspace/:workspaceId/admin/transfer/:transferId/retry-sync', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const transferId = String(req.params.transferId || '').trim();
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: 'Invalid or expired authentication token.' });
+      return;
+    }
+    if (!adminTransferService) {
+      res.status(503).json({ error: 'Company Admin transfer service requires PostgreSQL.' });
+      return;
+    }
+    if (!isExternalAdminTransferSyncConfigured) {
+      res.status(501).json({ error: 'Firestore sync handler is not configured.' });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const transfer = await adminTransferService.retryFirestoreSync({
+        workspaceId,
+        callerUid: caller.uid,
+        transferId,
+        useRegisteredOutboxHandler: true,
+      });
+      invalidateMasterDirectoryCache();
+      invalidateWorkspaceAccessCache(workspaceId);
+      invalidateMemberAccessCache(workspaceId);
+      invalidateTeamBillingSyncCache(workspaceId);
+      res.status(200).json({ ok: true, transfer });
+    } catch (err) {
+      if (err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error('Admin transfer retry-sync failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to retry Firestore sync.' });
+    }
+  });
+
+  const buildDriveHandoverAdapterForMigration = (
+    migration: DriveHandoverMigration
+  ): DriveHandoverAdapter => {
+    if (options.driveHandoverAdapterFactory) {
+      return options.driveHandoverAdapterFactory(migration);
+    }
+    return createGoogleDriveHandoverAdapter({
+      workspaceId: migration.workspaceId,
+      migrationId: migration.id,
+      driveType: migration.driveType,
+      sourceOwnerUid: migration.sourceOwnerUid,
+      destinationOwnerUid: migration.destinationOwnerUid,
+      sourceGoogleAccount: migration.sourceGoogleAccount,
+      destinationGoogleAccount: migration.destinationGoogleAccount,
+      tokenStore: googleByosTokenStore,
+      fetchImpl: oauthFetchImpl,
+      getOAuthCreds,
+      onResumableSessionUpdated: driveHandoverService
+        ? (progress) => driveHandoverService.updateItemResumableProgress(progress)
+        : undefined,
+    });
+  };
+
+  const doesExistingConnectionBelongToDepartingAdmin = async (
+    workspaceId: string,
+    sourceOwnerUid: string
+  ): Promise<boolean> => {
+    if (!postgresExecutor) return false;
+    const connRes = await postgresExecutor.query<Record<string, unknown>>(
+      `SELECT connected_by_user_id FROM workspace_drive_connections WHERE workspace_id = $1`,
+      [workspaceId]
+    );
+    const conn = connRes.rows[0];
+    return Boolean(conn && String(conn.connected_by_user_id) === sourceOwnerUid);
+  };
+
+  const authenticateAdminHandoverCaller = async (
+    req: express.Request,
+    res: express.Response
+  ): Promise<{ workspaceId: string; caller: { uid: string; email?: string | null; emailVerified: boolean } } | null> => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return null;
+    }
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return null;
+    }
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
+    if (!caller || !caller.emailVerified) {
+      res.status(403).json({ error: 'Verified authentication is required.' });
+      return null;
+    }
+    if (!driveHandoverService || !postgresExecutor) {
+      res.status(503).json({ error: 'Drive handover service requires PostgreSQL.' });
+      return null;
+    }
+    await ensurePgMigrations();
+    const pgAccess = await resolveAuthoritativePgAccess(workspaceId, caller.uid);
+    if (pgAccess.knownInPg && pgAccess.hasPendingTransfer) {
+      res.status(403).json({
+        error: 'Company Admin transfer synchronization is pending. Complete authority sync first.',
+        code: 'ADMIN_TRANSFER_SYNC_PENDING',
+      });
+      return null;
+    }
+    if (pgAccess.knownInPg && !pgAccess.adminAllowed) {
+      res.status(403).json({
+        error: 'Forbidden: active Company Admin authority is required for Drive handover.',
+        code: pgAccess.reason || 'COMPANY_ADMIN_REQUIRED',
+      });
+      return null;
+    }
+    return { workspaceId, caller };
+  };
+
+  // Phase 4 / Phase 3 Real Handover: Google Drive Ownership & Connection Handover endpoints (Admin only)
+  app.post('/api/workspace/:workspaceId/drive/handover/start', authInviteRouteLimiter, async (req, res) => {
+    const authCtx = await authenticateAdminHandoverCaller(req, res).catch((err) => {
+      console.error('Auth Drive handover start failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to verify Drive handover authorization.' });
+      return null;
+    });
+    if (!authCtx || !driveHandoverService) return;
+    const { workspaceId, caller } = authCtx;
+
+    const schema = z
+      .object({
+        handoverKind: z.enum(['admin_transfer', 'staff_departure']),
+        sourceOwnerUid: z.string().trim().min(1).max(128),
+        destinationOwnerUid: z.string().trim().min(1).max(128),
+        driveType: z.enum(['my_drive_personal', 'my_drive_workspace', 'shared_drive', 'unknown']),
+        sourceRootFolderId: z.string().trim().max(256).nullable().optional(),
+        sharedDriveId: z.string().trim().max(256).nullable().optional(),
+        sourceGoogleAccount: z.string().trim().max(200).nullable().optional(),
+        destinationGoogleAccount: z.string().trim().max(200).nullable().optional(),
+        idempotencyKey: z.string().trim().max(120).nullable().optional(),
+      })
+      .strict();
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid Drive handover payload.' });
+      return;
+    }
+    try {
+      let resolvedSourceRoot = parsed.data.sourceRootFolderId ?? null;
+      let resolvedSourceGoogleAccount = parsed.data.sourceGoogleAccount ?? null;
+      if (workspaceDriveRepository) {
+        if (parsed.data.handoverKind === 'admin_transfer') {
+          const conn = await workspaceDriveRepository.getConnection(workspaceId);
+          if (!resolvedSourceRoot && conn?.rootFolderId) {
+            resolvedSourceRoot = conn.rootFolderId;
+          }
+          if (!resolvedSourceGoogleAccount && conn?.googleAccountId) {
+            resolvedSourceGoogleAccount = conn.googleAccountId;
+          }
+        } else {
+          const memberFolder = await workspaceDriveRepository.getMemberFolder(
+            workspaceId,
+            parsed.data.sourceOwnerUid
+          );
+          if (!resolvedSourceRoot && memberFolder?.memberRootFolderId) {
+            resolvedSourceRoot = memberFolder.memberRootFolderId;
+          }
+        }
+      }
+
+      const migration = await driveHandoverService.startMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        ...parsed.data,
+        sourceRootFolderId: resolvedSourceRoot,
+        sourceGoogleAccount: resolvedSourceGoogleAccount,
+      });
+      res.status(201).json({ ok: true, migration });
+    } catch (err) {
+      if (err instanceof DriveHandoverError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error('Start Drive handover failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to start Drive handover migration.' });
+    }
+  });
+
+  app.get('/api/workspace/:workspaceId/drive/handover/:migrationId', authInviteRouteLimiter, async (req, res) => {
+    const authCtx = await authenticateAdminHandoverCaller(req, res).catch((err) => {
+      console.error('Auth Drive handover get failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to verify Drive handover authorization.' });
+      return null;
+    });
+    if (!authCtx || !driveHandoverService) return;
+    const { workspaceId, caller } = authCtx;
+    const migrationId = String(req.params.migrationId || '').trim();
+    try {
+      const result = await driveHandoverService.getMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId,
+      });
+      res.status(200).json({ ok: true, ...result });
+    } catch (err) {
+      if (err instanceof DriveHandoverError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error('Get Drive handover status failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to load Drive handover status.' });
+    }
+  });
+
+  app.get('/api/workspace/:workspaceId/drive/handover/:migrationId/oauth-url', authInviteRouteLimiter, async (req, res) => {
+    const authCtx = await authenticateAdminHandoverCaller(req, res).catch((err) => {
+      console.error('Auth Drive handover oauth-url failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to verify Drive handover authorization.' });
+      return null;
+    });
+    if (!authCtx || !driveHandoverService) return;
+    const { workspaceId, caller } = authCtx;
+    const migrationId = String(req.params.migrationId || '').trim();
+    const roleRaw = typeof req.query.role === 'string' ? req.query.role.trim() : '';
+    if (roleRaw !== 'source' && roleRaw !== 'destination') {
+      res.status(400).json({ error: 'Query parameter "role" must be either "source" or "destination".' });
+      return;
+    }
+
+    const creds = getOAuthCreds();
+    const baseUrl = resolveAppBaseUrl(req);
+    const redirectUri = `${baseUrl}/api/byos/google/callback`;
+    if (!creds.googleClientId || !creds.googleClientSecret) {
+      res.status(503).json({
+        setupRequired: true,
+        provider: 'google',
+        redirectUri,
+        requiredSecrets: ['GOOGLE_OAUTH_CLIENT_ID', 'GOOGLE_OAUTH_CLIENT_SECRET'],
+        error: 'Google Drive OAuth is not configured on the server.',
+      });
+      return;
+    }
+
+    try {
+      await driveHandoverService.getMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId,
+      });
+
+      const now = Date.now();
+      const requestedOrigin =
+        typeof req.query.origin === 'string' ? req.query.origin.trim().replace(/\/+$/, '') : '';
+      const openerOrigin = isTrustedOpenerOrigin(requestedOrigin, baseUrl)
+        ? requestedOrigin
+        : new URL(baseUrl).origin;
+
+      const state = crypto.randomBytes(24).toString('hex');
+      const codeVerifier = crypto.randomBytes(32).toString('base64url');
+      const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+
+      await oauthPendingStateStore.save(state, {
+        provider: 'google-drive',
+        uid: caller.uid,
+        workspaceId,
+        codeVerifier,
+        redirectUri,
+        openerOrigin,
+        expiresAtMs: now + 10 * 60_000,
+        purpose: roleRaw === 'source' ? 'drive_handover_source' : 'drive_handover_destination',
+        handoverMigrationId: migrationId,
+        handoverRole: roleRaw,
+      });
+
+      const params = new URLSearchParams({
+        client_id: creds.googleClientId,
+        redirect_uri: redirectUri,
+        response_type: 'code',
+        scope: 'https://www.googleapis.com/auth/drive.file',
+        access_type: 'offline',
+        prompt: 'consent',
+        include_granted_scopes: 'true',
+        state,
+        code_challenge: codeChallenge,
+        code_challenge_method: 'S256',
+      });
+
+      res.status(200).json({
+        ok: true,
+        role: roleRaw,
+        url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`,
+        redirectUri,
+        scopeCompatibility: describeDriveFileScopeCompatibility(),
+      });
+    } catch (err) {
+      if (err instanceof DriveHandoverError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error('Drive handover OAuth URL failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to initialize Drive handover OAuth flow.' });
+    }
+  });
+
+  app.post('/api/workspace/:workspaceId/drive/handover/:migrationId/bind-current-source', authInviteRouteLimiter, async (req, res) => {
+    const authCtx = await authenticateAdminHandoverCaller(req, res).catch((err) => {
+      console.error('Auth bind-current-source failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to verify Drive handover authorization.' });
+      return null;
+    });
+    if (!authCtx || !driveHandoverService) return;
+    const { workspaceId, caller } = authCtx;
+    const migrationId = String(req.params.migrationId || '').trim();
+
+    const parsed = z
+      .object({
+        sharedDriveId: z.string().trim().max(256).nullable().optional(),
+      })
+      .strict()
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid bind-current-source payload.' });
+      return;
+    }
+
+    try {
+      const { migration } = await driveHandoverService.getMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId,
+      });
+      const sharedToken = await googleByosTokenStore.getWorkspaceSharedToken({
+        workspaceId,
+        provider: 'google-drive',
+      });
+      if (!sharedToken || !sharedToken.refreshToken) {
+        res.status(404).json({
+          code: 'WORKSPACE_DRIVE_TOKEN_NOT_FOUND',
+          error: 'No existing workspace Google Drive OAuth connection found. Authorize the source Google account via OAuth instead.',
+        });
+        return;
+      }
+
+      const sourceTokenUid = `${HANDOVER_SOURCE_TOKEN_UID_PREFIX}${migration.id}`;
+      await googleByosTokenStore.saveToken({
+        workspaceId,
+        uid: sourceTokenUid,
+        provider: 'google-drive',
+        credentialScope: 'user_scoped',
+        email: sharedToken.email,
+        refreshToken: sharedToken.refreshToken,
+        accessToken: sharedToken.accessToken ?? null,
+        accessTokenExpiresAtIso: sharedToken.accessTokenExpiresAtIso ?? null,
+      });
+      const tokenRef = googleByosTokenStore.resolveStorageReference
+        ? googleByosTokenStore.resolveStorageReference({
+            workspaceId,
+            uid: sourceTokenUid,
+            provider: 'google-drive',
+            credentialScope: 'user_scoped',
+          }).reference
+        : `handover:${workspaceId}:${sourceTokenUid}`;
+
+      const conn = workspaceDriveRepository
+        ? await workspaceDriveRepository.getConnection(workspaceId)
+        : null;
+
+      const updated = await driveHandoverService.bindAuthorization({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId: migration.id,
+        role: 'source',
+        googleAccount: sharedToken.email ?? migration.sourceGoogleAccount,
+        tokenRef,
+        sharedDriveId: parsed.data.sharedDriveId ?? null,
+        sourceRootFolderId: conn?.rootFolderId ?? migration.sourceRootFolderId,
+      });
+      res.status(200).json({ ok: true, migration: updated });
+    } catch (err) {
+      if (err instanceof DriveHandoverError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error('Bind current source Drive failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to bind workspace source Drive connection.' });
+    }
+  });
+
+  app.post('/api/workspace/:workspaceId/drive/handover/:migrationId/inventory', authInviteRouteLimiter, async (req, res) => {
+    const authCtx = await authenticateAdminHandoverCaller(req, res).catch((err) => {
+      console.error('Auth Drive handover inventory failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to verify Drive handover authorization.' });
+      return null;
+    });
+    if (!authCtx || !driveHandoverService) return;
+    const { workspaceId, caller } = authCtx;
+    const migrationId = String(req.params.migrationId || '').trim();
+
+    const parsed = z.object({}).strict().safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Unexpected fields in Drive handover inventory request.' });
+      return;
+    }
+
+    try {
+      const { migration } = await driveHandoverService.getMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId,
+      });
+      const existingBelongsToDeparting = await doesExistingConnectionBelongToDepartingAdmin(
+        workspaceId,
+        migration.sourceOwnerUid
+      );
+      const requireOAuthBinding =
+        (migration.driveType !== 'shared_drive' && migration.driveType !== 'unknown') ||
+        (migration.driveType === 'shared_drive' && existingBelongsToDeparting);
+
+      const adapter = buildDriveHandoverAdapterForMigration(migration);
+      const updated = await driveHandoverService.runInventory({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId,
+        adapter,
+        requireOAuthBinding,
+      });
+      const full = await driveHandoverService.getMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId,
+      });
+      res.status(200).json({ ok: true, migration: updated, items: full.items });
+    } catch (err) {
+      if (err instanceof DriveHandoverError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error('Drive handover inventory failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to run Drive handover inventory.' });
+    }
+  });
+
+  app.post('/api/workspace/:workspaceId/drive/handover/:migrationId/execute', authInviteRouteLimiter, async (req, res) => {
+    const authCtx = await authenticateAdminHandoverCaller(req, res).catch((err) => {
+      console.error('Auth Drive handover execute failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to verify Drive handover authorization.' });
+      return null;
+    });
+    if (!authCtx || !driveHandoverService) return;
+    const { workspaceId, caller } = authCtx;
+    const migrationId = String(req.params.migrationId || '').trim();
+
+    const parsed = z
+      .object({
+        concurrency: z.number().int().min(1).max(6).optional(),
+      })
+      .strict()
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid execute payload.' });
+      return;
+    }
+
+    try {
+      const { migration } = await driveHandoverService.getMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId,
+      });
+      const existingBelongsToDeparting = await doesExistingConnectionBelongToDepartingAdmin(
+        workspaceId,
+        migration.sourceOwnerUid
+      );
+      const requireOAuthBinding =
+        (migration.driveType !== 'shared_drive' && migration.driveType !== 'unknown') ||
+        (migration.driveType === 'shared_drive' && existingBelongsToDeparting);
+
+      const adapter = buildDriveHandoverAdapterForMigration(migration);
+      const updated = await driveHandoverService.executeTransfers({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId,
+        adapter,
+        concurrency: parsed.data.concurrency,
+        requireOAuthBinding,
+      });
+      const full = await driveHandoverService.getMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId,
+      });
+      res.status(200).json({ ok: true, migration: updated, items: full.items });
+    } catch (err) {
+      if (err instanceof DriveHandoverError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error('Drive handover execute failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to execute Drive handover transfers.' });
+    }
+  });
+
+  app.post('/api/workspace/:workspaceId/drive/handover/:migrationId/verify', authInviteRouteLimiter, async (req, res) => {
+    const authCtx = await authenticateAdminHandoverCaller(req, res).catch((err) => {
+      console.error('Auth Drive handover verify failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to verify Drive handover authorization.' });
+      return null;
+    });
+    if (!authCtx || !driveHandoverService) return;
+    const { workspaceId, caller } = authCtx;
+    const migrationId = String(req.params.migrationId || '').trim();
+
+    const parsed = z.object({}).strict().safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Unexpected fields in Drive handover verify request.' });
+      return;
+    }
+
+    try {
+      const { migration } = await driveHandoverService.getMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId,
+      });
+      const adapter = buildDriveHandoverAdapterForMigration(migration);
+      const updated = await driveHandoverService.verifyTransfers({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId,
+        adapter,
+      });
+      const full = await driveHandoverService.getMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId,
+      });
+      res.status(200).json({ ok: true, migration: updated, items: full.items });
+    } catch (err) {
+      if (err instanceof DriveHandoverError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error('Drive handover verify failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to verify Drive handover integrity.' });
+    }
+  });
+
+  app.post('/api/workspace/:workspaceId/drive/handover/:migrationId/retry', authInviteRouteLimiter, async (req, res) => {
+    const authCtx = await authenticateAdminHandoverCaller(req, res).catch((err) => {
+      console.error('Auth Drive handover retry failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to verify Drive handover authorization.' });
+      return null;
+    });
+    if (!authCtx || !driveHandoverService) return;
+    const { workspaceId, caller } = authCtx;
+    const migrationId = String(req.params.migrationId || '').trim();
+
+    const parsed = z
+      .object({
+        concurrency: z.number().int().min(1).max(6).optional(),
+      })
+      .strict()
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid retry payload.' });
+      return;
+    }
+
+    try {
+      const { migration } = await driveHandoverService.getMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId,
+      });
+      const existingBelongsToDeparting = await doesExistingConnectionBelongToDepartingAdmin(
+        workspaceId,
+        migration.sourceOwnerUid
+      );
+      const requireOAuthBinding =
+        (migration.driveType !== 'shared_drive' && migration.driveType !== 'unknown') ||
+        (migration.driveType === 'shared_drive' && existingBelongsToDeparting);
+
+      const adapter = buildDriveHandoverAdapterForMigration(migration);
+      const updated = await driveHandoverService.retryMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId,
+        adapter,
+        concurrency: parsed.data.concurrency,
+        requireOAuthBinding,
+      });
+      const full = await driveHandoverService.getMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId,
+      });
+      res.status(200).json({ ok: true, migration: updated, items: full.items });
+    } catch (err) {
+      if (err instanceof DriveHandoverError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error('Drive handover retry failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to retry Drive handover migration.' });
+    }
+  });
+
+  app.post('/api/workspace/:workspaceId/drive/handover/:migrationId/cutover', authInviteRouteLimiter, async (req, res) => {
+    const authCtx = await authenticateAdminHandoverCaller(req, res).catch((err) => {
+      console.error('Auth Drive handover cutover failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to verify Drive handover authorization.' });
+      return null;
+    });
+    if (!authCtx || !driveHandoverService) return;
+    const { workspaceId, caller } = authCtx;
+    const migrationId = String(req.params.migrationId || '').trim();
+
+    const parsed = z.object({}).strict().safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Unexpected fields in Drive handover cutover request.' });
+      return;
+    }
+
+    try {
+      const { migration } = await driveHandoverService.getMigration({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId,
+      });
+
+      const destTokenUid = `${HANDOVER_DEST_TOKEN_UID_PREFIX}${migration.id}`;
+      const destToken =
+        (await googleByosTokenStore
+          .getToken({ workspaceId, uid: destTokenUid, provider: 'google-drive' })
+          .catch(() => null)) ??
+        (await googleByosTokenStore
+          .getToken({
+            workspaceId,
+            uid: migration.destinationOwnerUid,
+            provider: 'google-drive',
+          })
+          .catch(() => null));
+
+      const existingBelongsToDeparting = await doesExistingConnectionBelongToDepartingAdmin(
+        workspaceId,
+        migration.sourceOwnerUid
+      );
+
+      if (migration.driveType === 'shared_drive' && existingBelongsToDeparting) {
+        if (!destToken || !destToken.refreshToken) {
+          throw new DriveHandoverError(
+            401,
+            'DESTINATION_OAUTH_REQUIRED',
+            'Destination Company Admin must authorize Google Drive OAuth before Shared Drive cutover when existing connection belongs to departing Admin.'
+          );
+        }
+        const adapter = buildDriveHandoverAdapterForMigration(migration);
+        if (adapter.verifySharedDriveOrganizer) {
+          const orgCheck = await adapter.verifySharedDriveOrganizer({
+            sharedDriveId: migration.sharedDriveId || migration.sourceRootFolderId || '',
+            destinationGoogleAccount: migration.destinationGoogleAccount || '',
+          });
+          if (!orgCheck.isOrganizer) {
+            throw new DriveHandoverError(
+              403,
+              orgCheck.errorCode || 'SHARED_DRIVE_ORGANIZER_REQUIRED',
+              orgCheck.reason || 'Destination Admin lacks Organizer access on the Shared Drive.'
+            );
+          }
+        }
+      }
+
+      const promotedTokenRef = destToken
+        ? googleByosTokenStore.resolveStorageReference
+          ? googleByosTokenStore.resolveStorageReference({
+              workspaceId,
+              uid: migration.destinationOwnerUid,
+              provider: 'google-drive',
+              credentialScope: 'owner_workspace_shared',
+            }).reference
+          : migration.destinationTokenRef
+        : migration.destinationTokenRef;
+
+      const cutover = await driveHandoverService.cutoverAndActivate({
+        workspaceId,
+        callerUid: caller.uid,
+        migrationId: migration.id,
+        promotedTokenRef,
+        onActivateCanonicalIds: async () => {
+          if (migration.handoverKind === 'admin_transfer' && destToken && destToken.refreshToken) {
+            await byosCoordinator.commitConnection(workspaceId, 'google-drive', {
+              email: destToken.email ?? migration.destinationGoogleAccount,
+              onExclusiveReady: async () => {
+                await googleByosTokenStore.saveToken({
+                  workspaceId,
+                  uid: migration.destinationOwnerUid,
+                  provider: 'google-drive',
+                  credentialScope: 'owner_workspace_shared',
+                  email: destToken.email ?? migration.destinationGoogleAccount,
+                  refreshToken: destToken.refreshToken,
+                  accessToken: destToken.accessToken ?? null,
+                  accessTokenExpiresAtIso: destToken.accessTokenExpiresAtIso ?? null,
+                });
+              },
+            });
+          }
+        },
+      });
+
+      if (migration.handoverKind === 'staff_departure' && postgresExecutor) {
+        await postgresExecutor
+          .query(
+            `UPDATE workspace_member_drive_folders
+             SET access_status = 'revoked', revoked_at = COALESCE(revoked_at, NOW()), updated_at = NOW()
+             WHERE workspace_id = $1 AND user_id = $2`,
+            [workspaceId, migration.sourceOwnerUid]
+          )
+          .catch(() => undefined);
+      }
+
+      invalidateWorkspaceAccessCache(workspaceId);
+      res.status(200).json({ ok: true, ...cutover });
+    } catch (err) {
+      if (err instanceof DriveHandoverError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error('Drive handover cutover failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to execute Drive handover cutover.' });
+    }
+  });
+
+  // Phase 5: Staff Departure & Replacement (Admin only; never affects Admin, workspace, or subscription)
+  app.post('/api/workspace/:workspaceId/staff/depart', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
+    if (!caller || !caller.emailVerified) {
+      res.status(403).json({ error: 'Verified authentication is required.' });
+      return;
+    }
+    if (!staffDepartureDriveService) {
+      res.status(503).json({ error: 'Staff departure service requires PostgreSQL.' });
+      return;
+    }
+    const schema = z
+      .object({
+        departingStaffUid: z.string().trim().min(1).max(128),
+        destinationOwnerUid: z.string().trim().min(1).max(128).optional(),
+        reason: z.string().trim().max(120).optional(),
+        startDriveHandover: z.boolean().optional(),
+      })
+      .strict();
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid staff departure payload.' });
+      return;
+    }
+    try {
+      await ensurePgMigrations();
+      const pgAccess = await resolveAuthoritativePgAccess(workspaceId, caller.uid);
+      if (pgAccess.knownInPg && !pgAccess.adminAllowed) {
+        res.status(403).json({
+          error: 'Forbidden: active Company Admin authority is required to revoke staff members.',
+          code: pgAccess.reason || 'COMPANY_ADMIN_REQUIRED',
+        });
+        return;
+      }
+      const result = await staffDepartureDriveService.processStaffDeparture({
+        workspaceId,
+        callerUid: caller.uid,
+        departingStaffUid: parsed.data.departingStaffUid,
+        destinationOwnerUid: parsed.data.destinationOwnerUid,
+        reason: parsed.data.reason,
+        startDriveHandover: parsed.data.startDriveHandover,
+        useRegisteredOutboxHandler: true,
+      });
+      syncSseBroker?.disconnectUser(workspaceId, parsed.data.departingStaffUid, 'access_revoked');
+      await syncHub
+        ?.revokeSseTicketsForUser(workspaceId, parsed.data.departingStaffUid)
+        .catch(() => undefined);
+      if (workspaceDriveProvisioner) {
+        await workspaceDriveProvisioner
+          .handleStaffDeparture({ workspaceId, departingUserId: parsed.data.departingStaffUid })
+          .catch(() => undefined);
+      }
+      invalidateMasterDirectoryCache();
+      invalidateWorkspaceAccessCache(workspaceId);
+      invalidateMemberAccessCache(workspaceId, parsed.data.departingStaffUid);
+      invalidateHandoverSnapshotCache(workspaceId);
+      invalidateTeamBillingSyncCache(workspaceId);
+      res.status(200).json({ ok: true, ...result });
+    } catch (err) {
+      if (err instanceof StaffDepartureError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error('Staff departure processing failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to process staff departure.' });
     }
   });
 
@@ -7300,7 +9228,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
     if (!bearerMatch || !bearerMatch[1].trim()) return null;
     const idToken = bearerMatch[1].trim();
-    const caller = await masterTokenVerifier(idToken);
+    const caller = await criticalTokenVerifier(idToken);
     if (!caller || !caller.emailVerified) return null;
     if (caller.status && caller.status !== 'active' && !(caller.emailVerified && caller.admin === true)) {
       return null;
@@ -7326,6 +9254,16 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     workspaceId: string,
     idToken: string
   ): Promise<boolean> => {
+    // 1. Authoritative PostgreSQL check takes precedence over stale Firebase custom claims.
+    const pgAccess = await resolveAuthoritativePgAccess(workspaceId, caller.uid);
+    if (pgAccess.knownInPg) {
+      if (caller.emailVerified && caller.admin === true && workspaceId === caller.uid && !pgAccess.hasPendingTransfer) {
+        return true;
+      }
+      return pgAccess.adminAllowed;
+    }
+
+    // 2. Fallback for legacy Firestore-only / personal workspaces.
     if (caller.role === 'company_staff' || caller.role === 'admin_staff') {
       return false;
     }
@@ -7439,6 +9377,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     res.json({
       url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`,
       redirectUri,
+      scopeCompatibility: describeDriveFileScopeCompatibility(),
     });
   });
 
@@ -7587,19 +9526,40 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       }
 
       const expiresInSec = Number(tokenData.expires_in) || 3500;
+      const isHandoverDestinationOAuth = pending.purpose === 'drive_handover_destination';
+      const isHandoverSourceOAuth = pending.purpose === 'drive_handover_source';
       let existingStoredToken = null;
       if (!tokenData.refresh_token) {
         try {
-          existingStoredToken =
-            (await googleByosTokenStore.getWorkspaceSharedToken({
+          if (isHandoverDestinationOAuth && pending.handoverMigrationId) {
+            existingStoredToken = await googleByosTokenStore.getToken({
               workspaceId: pending.workspaceId,
+              uid: `${HANDOVER_DEST_TOKEN_UID_PREFIX}${pending.handoverMigrationId}`,
               provider: 'google-drive',
-            })) ??
-            (await googleByosTokenStore.getToken({
-              workspaceId: pending.workspaceId,
-              uid: pending.uid,
-              provider: 'google-drive',
-            }));
+            });
+          } else if (isHandoverSourceOAuth && pending.handoverMigrationId) {
+            existingStoredToken =
+              (await googleByosTokenStore.getToken({
+                workspaceId: pending.workspaceId,
+                uid: `${HANDOVER_SOURCE_TOKEN_UID_PREFIX}${pending.handoverMigrationId}`,
+                provider: 'google-drive',
+              })) ??
+              (await googleByosTokenStore.getWorkspaceSharedToken({
+                workspaceId: pending.workspaceId,
+                provider: 'google-drive',
+              }));
+          } else {
+            existingStoredToken =
+              (await googleByosTokenStore.getWorkspaceSharedToken({
+                workspaceId: pending.workspaceId,
+                provider: 'google-drive',
+              })) ??
+              (await googleByosTokenStore.getToken({
+                workspaceId: pending.workspaceId,
+                uid: pending.uid,
+                provider: 'google-drive',
+              }));
+          }
         } catch (credErr) {
           if (
             credErr instanceof ByosCredentialStoreError &&
@@ -7643,6 +9603,189 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
             credentialScope: 'owner_workspace_shared',
           }).reference
         : `unknown:${pending.workspaceId}:google-drive`;
+
+      // Security guard: protect BOTH PostgreSQL-registered and legacy Firestore-only shared workspaces
+      // so non-admin Staff or unverified callers can never overwrite the Company Admin's workspace Drive binding/token.
+      const sendCallbackOwnershipError = (code: string, message: string) => {
+        res
+          .status(403)
+          .type('text/html')
+          .send(
+            renderOAuthCallbackHtml(
+              {
+                type: 'VEYLO_OAUTH_ERROR',
+                provider: 'google-drive',
+                errorCode: code,
+                error: message,
+              },
+              targetOrigin
+            )
+          );
+      };
+
+      const pgAccess = await resolveAuthoritativePgAccess(pending.workspaceId, pending.uid);
+      if (pgAccess.knownInPg) {
+        if (pgAccess.hasPendingTransfer) {
+          sendCallbackOwnershipError(
+            'ADMIN_TRANSFER_SYNC_PENDING',
+            'Company Admin transfer synchronization is still pending. Complete transfer sync before connecting workspace Google Drive.'
+          );
+          return;
+        }
+        if (!pgAccess.adminAllowed) {
+          sendCallbackOwnershipError(
+            pgAccess.reason || 'COMPANY_ADMIN_REQUIRED',
+            'Only the active Company Admin may connect or replace the workspace Google Drive connection.'
+          );
+          return;
+        }
+      } else {
+        // Legacy Firestore-only / pre-migration workspace guard: inspect all authoritative sources & fail closed
+        if (hasFirebaseAdminCredentials()) {
+          const fsStatus = await getWorkspaceAccessStatus(pending.workspaceId).catch(() => null);
+          if (fsStatus?.exists && fsStatus.ownerId && fsStatus.ownerId !== pending.uid) {
+            sendCallbackOwnershipError(
+              'COMPANY_ADMIN_REQUIRED',
+              'Only the active Company Admin may connect or replace this workspace Google Drive connection.'
+            );
+            return;
+          }
+        }
+        if (handoverPersistenceStore.isConfigured()) {
+          const fsMember = await handoverPersistenceStore
+            .getMember(pending.workspaceId, pending.uid)
+            .catch(() => undefined);
+          if (
+            fsMember &&
+            (fsMember.role !== 'company_admin' || fsMember.status !== 'active')
+          ) {
+            sendCallbackOwnershipError(
+              'COMPANY_ADMIN_REQUIRED',
+              'Staff or revoked members cannot connect or replace the workspace Google Drive connection.'
+            );
+            return;
+          }
+        }
+        const teamMember = teamHubService
+          .getOrSeedWorkspace(pending.workspaceId)
+          .members.get(pending.uid);
+        if (
+          teamMember &&
+          (teamMember.systemRole !== 'company_admin' || teamMember.status !== 'active')
+        ) {
+          sendCallbackOwnershipError(
+            'COMPANY_ADMIN_REQUIRED',
+            'Only the active Company Admin may connect or replace the workspace Google Drive connection.'
+          );
+          return;
+        }
+        if (options.checkWorkspaceMember) {
+          const verdict = await options
+            .checkWorkspaceMember(pending.workspaceId, pending.uid, '')
+            .catch(() => 'none' as const);
+          if (verdict !== 'owner') {
+            sendCallbackOwnershipError(
+              'COMPANY_ADMIN_REQUIRED',
+              'Only the verified workspace owner may connect or replace this Google Drive connection.'
+            );
+            return;
+          }
+        }
+        // Fail closed when target workspaceId != caller uid unless explicitly verified as owner in TeamHub/Firestore
+        if (pending.workspaceId !== pending.uid) {
+          const fsConfirmedOwner = hasFirebaseAdminCredentials()
+            ? await getWorkspaceAccessStatus(pending.workspaceId)
+                .then((s) => Boolean(s.exists && s.ownerId === pending.uid))
+                .catch(() => false)
+            : false;
+          const teamConfirmedOwner = Boolean(
+            teamMember && teamMember.systemRole === 'company_admin' && teamMember.status === 'active'
+          );
+          const checkMemberConfirmedOwner = options.checkWorkspaceMember
+            ? (await options
+                .checkWorkspaceMember(pending.workspaceId, pending.uid, '')
+                .catch(() => 'none')) === 'owner'
+            : false;
+          if (!fsConfirmedOwner && !teamConfirmedOwner && !checkMemberConfirmedOwner) {
+            sendCallbackOwnershipError(
+              'WORKSPACE_OWNERSHIP_UNVERIFIED',
+              'Unable to verify Company Admin ownership for this shared workspace.'
+            );
+            return;
+          }
+        }
+      }
+
+      // If this OAuth flow was initiated for a Drive handover (source or destination),
+      // bind the encrypted credential strictly to that migration's dedicated slot without
+      // overwriting the live workspace BYOS connection prior to verified cutover.
+      if (isHandoverSourceOAuth || isHandoverDestinationOAuth) {
+        const handoverRole: 'source' | 'destination' = isHandoverSourceOAuth
+          ? 'source'
+          : 'destination';
+        const migrationId = String(pending.handoverMigrationId || '').trim();
+        if (!driveHandoverService || !migrationId) {
+          sendCallbackOwnershipError(
+            'HANDOVER_CONTEXT_MISSING',
+            'Drive handover migration context is missing for this OAuth callback.'
+          );
+          return;
+        }
+        await ensurePgMigrations();
+        const roleUid = `${
+          handoverRole === 'source'
+            ? HANDOVER_SOURCE_TOKEN_UID_PREFIX
+            : HANDOVER_DEST_TOKEN_UID_PREFIX
+        }${migrationId}`;
+        await googleByosTokenStore.saveToken({
+          workspaceId: pending.workspaceId,
+          uid: roleUid,
+          provider: 'google-drive',
+          credentialScope: 'user_scoped',
+          email: accountEmail,
+          refreshToken: effectiveRefreshToken,
+          accessToken: tokenData.access_token,
+          accessTokenExpiresAtIso: new Date(Date.now() + expiresInSec * 1000).toISOString(),
+        });
+        const boundTokenRef = googleByosTokenStore.resolveStorageReference
+          ? googleByosTokenStore.resolveStorageReference({
+              workspaceId: pending.workspaceId,
+              uid: roleUid,
+              provider: 'google-drive',
+              credentialScope: 'user_scoped',
+            }).reference
+          : `handover:${pending.workspaceId}:${roleUid}`;
+
+        await driveHandoverService.bindAuthorization({
+          workspaceId: pending.workspaceId,
+          callerUid: pending.uid,
+          migrationId,
+          role: handoverRole,
+          googleAccount: accountEmail,
+          tokenRef: boundTokenRef,
+        });
+
+        res
+          .status(200)
+          .type('text/html')
+          .send(
+            renderOAuthCallbackHtml(
+              {
+                type: 'VEYLO_OAUTH_SUCCESS',
+                provider: 'google-drive',
+                purpose: pending.purpose,
+                handoverMigrationId: migrationId,
+                handoverRole,
+                expiresIn: Number(tokenData.expires_in) || 3500,
+                accountEmail,
+                hasRefreshToken: Boolean(effectiveRefreshToken),
+                verified: true,
+              },
+              targetOrigin
+            )
+          );
+        return;
+      }
 
       await byosCoordinator.commitConnection(pending.workspaceId, 'google-drive', {
         email: accountEmail,
@@ -7862,7 +10005,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
     const idToken = bearerMatch[1].trim();
-    const caller = await masterTokenVerifier(idToken);
+    const caller = await criticalTokenVerifier(idToken);
     if (!caller) {
       res.status(401).json({ error: 'Invalid or expired authentication token.' });
       return;
@@ -11910,6 +14053,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       });
     } catch (err) {
       if (
+        err instanceof DriveDeleteProtectedError ||
         err instanceof ByosBrokerError ||
         err instanceof ByosCredentialStoreError ||
         err instanceof DriveFolderRepairError
@@ -11918,7 +14062,16 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         return;
       }
       if (err instanceof ByosTransportError) {
-        const status = err.code === 'auth_expired' ? 401 : err.code === 'conflict' ? 409 : 502;
+        const status =
+          err.code === 'auth_expired'
+            ? 401
+            : err.code === 'permission_denied'
+              ? 403
+              : err.code === 'rate_limited'
+                ? 429
+                : err.code === 'conflict'
+                  ? 409
+                  : 502;
         res.status(status).json({ code: err.code, error: err.message });
         return;
       }
@@ -11976,7 +14129,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return null;
     }
     const idToken = bearerMatch[1].trim();
-    const caller = await masterTokenVerifier(idToken);
+    const caller = await criticalTokenVerifier(idToken);
     if (!caller || !caller.emailVerified) {
       res.status(401).json({ error: 'Verified authentication token is required.' });
       return null;
@@ -12134,7 +14287,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return null;
     }
     const idToken = bearerMatch[1].trim();
-    const caller = await masterTokenVerifier(idToken);
+    const useCriticalCheck = Boolean(
+      opts.requireCompanyAdmin ||
+        req.path.includes('/team/') ||
+        req.path.includes('/byos/')
+    );
+    const caller = await (useCriticalCheck ? criticalTokenVerifier : masterTokenVerifier)(idToken);
     if (!caller) {
       res.status(401).json({ error: 'Invalid or expired authentication token.' });
       return null;
@@ -12152,29 +14310,32 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.status(403).json({ error: 'Forbidden: platform support staff cannot access tenant CRM data.' });
       return null;
     }
-    const hasMemberAccess = await verifyWorkspaceMemberAccess(caller, workspaceId, idToken);
+    const pgAccess = await resolveAuthoritativePgAccess(workspaceId, caller.uid);
+    const hasMemberAccess = pgAccess.knownInPg
+      ? isMaster || pgAccess.memberAllowed
+      : await verifyWorkspaceMemberAccess(caller, workspaceId, idToken);
     if (!hasMemberAccess && !isMaster) {
       res.status(403).json({ error: 'Forbidden: workspace access denied.' });
       return null;
     }
     if (opts.requireCompanyAdmin && !isMaster) {
       let authorizedCompanyAdmin = false;
-      if (caller.role !== 'company_staff' && caller.role !== 'admin_staff') {
-        if (caller.role === 'company_admin' && (!caller.companyId || caller.companyId === workspaceId)) {
-          authorizedCompanyAdmin = true;
-        } else {
-          authorizedCompanyAdmin = await verifyWorkspaceOwnerCaller(caller, workspaceId, idToken);
-        }
-      }
-      if (!authorizedCompanyAdmin && caller.role !== 'admin_staff') {
-        // Check authoritative TeamHub member role for promoted Company Admins whose token lacks custom role claim
-        const liveMember = teamHubService.getOrSeedWorkspace(workspaceId).members.get(caller.uid);
-        if (liveMember && liveMember.status === 'active' && liveMember.systemRole === 'company_admin') {
-          authorizedCompanyAdmin = true;
+      if (pgAccess.knownInPg) {
+        authorizedCompanyAdmin = pgAccess.adminAllowed;
+      } else {
+        authorizedCompanyAdmin = await verifyWorkspaceOwnerCaller(caller, workspaceId, idToken);
+        if (!authorizedCompanyAdmin && caller.role !== 'company_staff' && caller.role !== 'admin_staff') {
+          const liveMember = teamHubService.getOrSeedWorkspace(workspaceId).members.get(caller.uid);
+          if (liveMember && liveMember.status === 'active' && liveMember.systemRole === 'company_admin') {
+            authorizedCompanyAdmin = true;
+          }
         }
       }
       if (!authorizedCompanyAdmin) {
-        res.status(403).json({ error: 'Forbidden: only Company Admins may perform this action.' });
+        res.status(403).json({
+          error: 'Forbidden: only Company Admins may perform this action.',
+          ...(pgAccess.reason ? { code: pgAccess.reason } : {}),
+        });
         return null;
       }
     }
@@ -12194,9 +14355,13 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
     const role: TeamCallerContext['role'] = isMaster
       ? 'master_admin'
-      : caller.role === 'company_staff'
-        ? 'company_staff'
-        : 'company_admin';
+      : pgAccess.knownInPg
+        ? pgAccess.adminAllowed
+          ? 'company_admin'
+          : 'company_staff'
+        : caller.role === 'company_staff'
+          ? 'company_staff'
+          : 'company_admin';
     return {
       caller,
       idToken,
@@ -13119,6 +15284,75 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
     try {
       await teamHubService.hydrateWorkspace(workspaceId);
+      let pgDepartureResult: Awaited<
+        ReturnType<NonNullable<typeof staffDepartureDriveService>['processStaffDeparture']>
+      > | null = null;
+      if (workspaceLifecycleService) {
+        await ensurePgMigrations();
+        const [pgWs, pgMem, pgCallerMem] = await Promise.all([
+          workspaceLifecycleService.getWorkspace(workspaceId).catch(() => null),
+          workspaceLifecycleService.getMembership(workspaceId, memberUid).catch(() => null),
+          workspaceLifecycleService.getMembership(workspaceId, auth.caller.uid).catch(() => null),
+        ]);
+        if (pgWs) {
+          teamHubService.syncWorkspaceBilling(workspaceId, {
+            ownerId: pgWs.companyAdminUid,
+          });
+        }
+        const seedPgMember = (
+          m: NonNullable<typeof pgMem>,
+          fallbackStatus?: 'active' | 'suspended' | 'revoked'
+        ) => {
+          const wsState = teamHubService.getOrSeedWorkspace(workspaceId);
+          if (!wsState.members.has(m.userId)) {
+            teamHubService.applyAuthoritativeHandoverMemberState(workspaceId, {
+              uid: m.userId,
+              email: m.email,
+              displayName: m.displayName,
+              workspaceId,
+              companyId: workspaceId,
+              role: m.role,
+              status: fallbackStatus ?? m.status,
+              handoverPending: false,
+              handoverOperationId: null,
+              handoverStage: null,
+              handoverReason: null,
+              handoverSuspendedAt: null,
+              handoverSuspendedByUid: null,
+              handoverReplacementUid: null,
+              handoverCompletedAt: null,
+              handoverCompletedByUid: null,
+              updatedAt: m.updatedAt,
+            });
+          }
+        };
+        if (pgCallerMem) {
+          seedPgMember(pgCallerMem);
+        }
+        if (pgMem) {
+          seedPgMember(pgMem, pgMem.status);
+        }
+        if (parsed.data.status === 'revoked' && staffDepartureDriveService && pgMem) {
+          pgDepartureResult = await staffDepartureDriveService.processStaffDeparture({
+            workspaceId,
+            callerUid: auth.caller.uid,
+            departingStaffUid: memberUid,
+            useRegisteredOutboxHandler: true,
+          });
+        } else if (
+          parsed.data.status === 'revoked' &&
+          !pgMem &&
+          isExternalStaffRevokeConfigured &&
+          billingStore.revokeWorkspaceMemberExternalAccess
+        ) {
+          await billingStore.revokeWorkspaceMemberExternalAccess({
+            workspaceId,
+            memberUid,
+            actorUid: auth.caller.uid,
+            reason: 'revoked_from_team_hub',
+          });
+        }
+      }
       const member = teamHubService.updateMember(workspaceId, auth.teamCaller, memberUid, parsed.data);
       const persisted = await teamHubService.persistWorkspace(workspaceId);
       invalidateMemberAccessCache(workspaceId, memberUid);
@@ -13140,8 +15374,31 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       } else if (parsed.data.customRoleId !== undefined || parsed.data.status !== undefined) {
         syncSseBroker?.disconnectUser(workspaceId, memberUid, 'permissions_changed');
       }
-      res.json({ ok: true, member, persistenceMode: persisted.mode });
+      res.json({
+        ok: true,
+        member,
+        persistenceMode: persisted.mode,
+        ...(pgDepartureResult
+          ? {
+              departureId: pgDepartureResult.departureId,
+              departureSyncStatus: pgDepartureResult.departureSyncStatus,
+              seatReleased: pgDepartureResult.seatReleased,
+            }
+          : {}),
+      });
     } catch (err) {
+      if (err instanceof ExternalAuthoritySyncError) {
+        res.status(err.status).json({
+          error: err.message,
+          code: err.code || 'EXTERNAL_SYNC_FAILED',
+          retryable: err.retryable,
+        });
+        return;
+      }
+      if (err instanceof StaffDepartureError || err instanceof WorkspaceLifecycleError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
       handleTeamRouteError(res, err, 'Unable to update team member.');
     }
   });
@@ -14188,7 +16445,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return null;
     }
     const idToken = bearerMatch[1].trim();
-    const caller = await masterTokenVerifier(idToken);
+    const caller = await criticalTokenVerifier(idToken);
     if (!caller) {
       res.status(401).json({ error: 'Invalid or expired authentication token.' });
       return null;
@@ -14202,21 +16459,17 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return null;
     }
 
-    const isOwnerOrAdminClaim =
-      caller.role !== 'company_staff' &&
-      caller.role !== 'admin_staff' &&
-      (workspaceId === caller.uid ||
-        (caller.companyId === workspaceId && caller.role === 'company_admin') ||
-        Boolean(caller.emailVerified && caller.admin === true));
-
-    let isAdmin = isOwnerOrAdminClaim;
-    if (!isAdmin && caller.role !== 'company_staff' && caller.role !== 'admin_staff') {
-      const hasMember = await verifyWorkspaceMemberAccess(caller, workspaceId, idToken);
-      isAdmin = hasMember;
-    }
+    const isMaster = Boolean(caller.emailVerified && caller.admin === true);
+    const pgAccess = await resolveAuthoritativePgAccess(workspaceId, caller.uid);
+    const isAdmin = isMaster
+      ? true
+      : pgAccess.knownInPg
+        ? pgAccess.adminAllowed
+        : await verifyWorkspaceOwnerCaller(caller, workspaceId, idToken);
     if (!isAdmin) {
       res.status(403).json({
         error: 'Forbidden: only Company Admins can configure or trigger outbound webhooks.',
+        ...(pgAccess.reason ? { code: pgAccess.reason } : {}),
       });
       return null;
     }
@@ -15694,12 +17947,181 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
       res.status(200).json({ ok: true, ...result, manifestVersionToken: null });
     } catch (err) {
-      if (err instanceof DriveIdentityError || err instanceof WorkspaceDriveAccessError || err instanceof ByosBrokerError) {
+      if (
+        err instanceof DriveDeleteProtectedError ||
+        err instanceof DriveIdentityError ||
+        err instanceof WorkspaceDriveAccessError ||
+        err instanceof ByosBrokerError
+      ) {
         res.status(err.status).json({ code: err.code, error: err.message });
         return;
       }
       res.status(500).json({
         error: redactSecretsForLog(err instanceof Error ? err.message : 'Unable to delete Drive file.'),
+      });
+    }
+  });
+
+  const driveProtectionUpdateSchema = z
+    .object({
+      allowCustomerDriveDelete: z.boolean().nullable(),
+    })
+    .strict();
+
+  app.get('/api/byos/:workspaceId/drive/protection', async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireCompanyAdmin: false,
+      requireActivePass: false,
+    });
+    if (!auth) return;
+    try {
+      const policy = await resolveWorkspaceDriveDeletePolicy(workspaceId);
+      let accessToken: string | null = null;
+      let inspectFolderId: string | null = null;
+      try {
+        const conn = workspaceDriveRepositoryRef
+          ? await workspaceDriveRepositoryRef.getConnection(workspaceId)
+          : null;
+        inspectFolderId = conn?.workspaceRootFolderId || conn?.rootFolderId || null;
+        if (inspectFolderId) {
+          const tokenCtx = await serverByosBroker.getValidGoogleAccessToken(workspaceId);
+          accessToken = tokenCtx.accessToken;
+        }
+      } catch {
+        // Non-fatal: report honest unknown capability state if token/connection unavailable
+      }
+      const capabilities = await inspectGoogleDrivePermissionCapabilities({
+        accessToken,
+        folderId: inspectFolderId,
+        effectiveAllowCustomerDelete: policy.effectiveAllowCustomerDelete,
+        fetchImpl: oauthFetchImpl,
+      });
+      res.status(200).json({
+        ok: true,
+        workspaceId,
+        ...policy,
+        protectedResourceTypes: PROTECTED_DRIVE_RESOURCE_TYPES,
+        explanation: DRIVE_PROTECTION_EXPLANATION,
+        capabilities,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: redactSecretsForLog(
+          err instanceof Error ? err.message : 'Unable to load Google Drive protection policy.'
+        ),
+      });
+    }
+  });
+
+  app.put('/api/byos/:workspaceId/drive/protection', workspaceWriteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireCompanyAdmin: true,
+      requireActivePass: false,
+    });
+    if (!auth) return;
+    const parsed = driveProtectionUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid request body. Expected { allowCustomerDriveDelete: boolean | null }.',
+      });
+      return;
+    }
+    if (!postgresSyncHub) {
+      res.status(503).json({
+        code: 'POSTGRES_SYNC_UNAVAILABLE',
+        error: 'PostgreSQL is not configured on this server to store workspace settings.',
+      });
+      return;
+    }
+    try {
+      const latest = await postgresSyncHub.getLatestWorkspaceSettingsRecord(workspaceId);
+      const recordId = latest?.recordId || workspaceId;
+      const nextData: Record<string, unknown> = {
+        ...(latest?.data || {}),
+        id: recordId,
+        allowCustomerDriveDelete: parsed.data.allowCustomerDriveDelete,
+        updatedAt: new Date().toISOString(),
+      };
+      const commitRes = await postgresSyncHub.commitOperation({
+        workspaceId,
+        operationId: `op_drive_protection_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        actorUid: auth.caller.uid,
+        actorName:
+          auth.teamCaller.displayName || auth.caller.displayName || auth.caller.email || 'Admin',
+        module: 'workspace',
+        recordId,
+        opType: 'update',
+        baseRevision: latest?.currentRevision || 0,
+        payload: nextData,
+        changedFields: ['allowCustomerDriveDelete', 'updatedAt'],
+      });
+      if (commitRes.status === 'accepted') {
+        syncSseBroker?.publishOperation(commitRes.operation, 'all');
+      } else if (commitRes.status === 'conflict') {
+        res.status(409).json({
+          code: 'WORKSPACE_SETTINGS_CONFLICT',
+          error: 'Workspace settings were updated concurrently. Please retry.',
+        });
+        return;
+      }
+      const policy = resolveEffectiveDriveDeletePolicy({
+        workspaceOverride: parsed.data.allowCustomerDriveDelete,
+      });
+      logDriveProtectionEvent('[stage2-drive-protection]', {
+        workspaceId,
+        resourceType: 'workspace_policy',
+        operation: 'updateDriveProtectionPolicy',
+        result: policy.effectiveAllowCustomerDelete ? 'customer_delete_enabled' : 'customer_delete_disabled',
+        reason:
+          parsed.data.allowCustomerDriveDelete === null
+            ? 'reset_to_env_default'
+            : `admin_override_${parsed.data.allowCustomerDriveDelete}`,
+        policySource: policy.effectiveSource,
+        actorUid: auth.caller.uid,
+      });
+      let accessToken: string | null = null;
+      let inspectFolderId: string | null = null;
+      try {
+        const conn = workspaceDriveRepositoryRef
+          ? await workspaceDriveRepositoryRef.getConnection(workspaceId)
+          : null;
+        inspectFolderId = conn?.workspaceRootFolderId || conn?.rootFolderId || null;
+        if (inspectFolderId) {
+          const tokenCtx = await serverByosBroker.getValidGoogleAccessToken(workspaceId);
+          accessToken = tokenCtx.accessToken;
+        }
+      } catch {
+        // Non-fatal
+      }
+      const capabilities = await inspectGoogleDrivePermissionCapabilities({
+        accessToken,
+        folderId: inspectFolderId,
+        effectiveAllowCustomerDelete: policy.effectiveAllowCustomerDelete,
+        fetchImpl: oauthFetchImpl,
+      });
+      res.status(200).json({
+        ok: true,
+        workspaceId,
+        ...policy,
+        protectedResourceTypes: PROTECTED_DRIVE_RESOURCE_TYPES,
+        explanation: DRIVE_PROTECTION_EXPLANATION,
+        capabilities,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: redactSecretsForLog(
+          err instanceof Error ? err.message : 'Unable to update Google Drive protection policy.'
+        ),
       });
     }
   });
@@ -15995,6 +18417,13 @@ async function startServer() {
     const stage2SyncRef = app.locals.stage2DriveSyncEngine as Stage2DriveSyncEngine | null | undefined;
     if (stage2SyncRef) {
       stage2SyncRef.stopBackgroundScheduler();
+    }
+    const authorityOutboxRef = app.locals.workspaceAuthorityOutboxService as
+      | WorkspaceAuthorityOutboxService
+      | null
+      | undefined;
+    if (authorityOutboxRef) {
+      authorityOutboxRef.stopBackgroundScheduler();
     }
     const sseBrokerRef = app.locals.syncSseBroker as SyncSseBroker | null | undefined;
     if (sseBrokerRef) {

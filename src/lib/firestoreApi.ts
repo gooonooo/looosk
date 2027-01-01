@@ -11,6 +11,8 @@ export interface VerifiedCaller {
   role?: 'master_admin' | 'admin_staff' | 'company_admin' | 'company_staff';
   companyId?: string;
   status?: string;
+  /** Cryptographically verified Firebase ID token auth_time claim (Unix epoch seconds). */
+  authTime?: number;
 }
 
 export type FirestoreTokenVerifier = (idToken: string) => Promise<VerifiedCaller | null>;
@@ -575,6 +577,11 @@ function mapDecodedClaimsToCaller(decoded: Record<string, unknown>): VerifiedCal
     rawRole === 'company_staff'
       ? rawRole
       : undefined;
+  const rawAuthTime = decoded.auth_time;
+  const authTime =
+    typeof rawAuthTime === 'number' && Number.isFinite(rawAuthTime) && rawAuthTime > 0
+      ? Math.floor(rawAuthTime)
+      : undefined;
   return {
     uid,
     email,
@@ -586,6 +593,7 @@ function mapDecodedClaimsToCaller(decoded: Record<string, unknown>): VerifiedCal
     role: decoded.admin === true ? 'master_admin' : claimRole,
     companyId: typeof decoded.companyId === 'string' ? decoded.companyId : undefined,
     status: typeof decoded.status === 'string' ? decoded.status : undefined,
+    ...(authTime !== undefined ? { authTime } : {}),
   };
 }
 
